@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 import requests as std_requests
@@ -24,9 +25,17 @@ from database import (
 )
 
 logger = logging.getLogger(__name__)
-TSDB_KEY = "123"
+TSDB_KEY = "3"  # Chiave pubblica free di TheSportsDB
 
-# CSV ufficiali gratuiti Football-Data.co.uk (stagione 2026/27) -> migliaia di gare reali per Archivio Interno
+# Stato globale condiviso per avvisare l'utente durante lo scaricamento
+_SYNC_LOCK = threading.Lock()
+SYNC_STATUS = {
+    "running": False,
+    "started_at": None,
+    "last_finished": None,
+    "last_counts": {},
+}
+
 FD_UK_MAIN = {
     "ita.1": ("I1", "Serie A"),
     "ita.2": ("I2", "Serie B"),
@@ -61,7 +70,6 @@ FD_UK_EXTRA = {
     "aut.1": ("AUT", "Bundesliga"),
 }
 
-# Understat: marcatori reali stagionali (gol, assist, presenze) senza API key
 UNDERSTAT_LEAGUES = {
     "ita.1": "Serie_A",
     "eng.1": "EPL",
@@ -163,11 +171,9 @@ TEAM_ALIASES = {
 
 
 def normalize_team_key(name: str) -> str:
-    """Normalizza i nomi squadra tra fonti diverse (es. 'Atalanta BC' -> 'atalanta', 'Man United' -> 'manchester united')."""
     if not name:
         return ""
     s = name.lower().strip()
-    # Rimuove accenti comuni
     for a, b in (("à", "a"), ("á", "a"), ("è", "e"), ("é", "e"), ("ì", "i"), ("í", "i"),
                  ("ò", "o"), ("ó", "o"), ("ù", "u"), ("ú", "u"), ("ü", "u"), ("ö", "o"), ("ä", "a"), ("ñ", "n"), ("ç", "c")):
         s = s.replace(a, b)
@@ -183,7 +189,6 @@ def normalize_team_key(name: str) -> str:
 
 
 def teams_match(name_a: str, name_b: str) -> bool:
-    """Confronto robusto tra due nomi squadra provenienti da API diverse."""
     ka, kb = normalize_team_key(name_a), normalize_team_key(name_b)
     if not ka or not kb:
         return False
@@ -210,10 +215,10 @@ def _safe_get(url: str, params=None, headers=None, timeout=12, log_err=False, us
     return None
 
 
-def _safe_get_text(url: str, timeout=15, use_std=True) -> str | None:
+def _safe_get_text(url: str, headers=None, timeout=15, use_std=True) -> str | None:
     client = std_requests if use_std else HTTP
     try:
-        r = client.get(url, timeout=timeout)
+        r = client.get(url, headers=headers, timeout=timeout)
         if r.status_code == 200:
             return r.text
     except Exception as e:
@@ -252,22 +257,20 @@ def _match_already_exists(db, sport: str, league_code: str, match_date: str, hom
     return None
 
 
-# --- MOTORE 1: FOOTBALL-DATA.CO.UK (CSV GRATUITI -> POPOLA SUBITO ARCHIVIO INTERNO CON MIGLIAIA DI GARE) ---
+# --- MOTORE 1: FOOTBALL-DATA.CO.UK (CSV GRATUITI -> ARCHIVIO INTERNO) ---
 def fetch_football_data_uk_history(db):
-    """Scarica tutti i risultati reali della stagione 2026/27 per 28 leghe e popola MatchHistory."""
     existing_keys = {
         (h.sport, h.match_date, normalize_team_key(h.home_team), normalize_team_key(h.away_team))
         for h in db.query(MatchHistory).filter_by(sport="football").all()
     }
     added = 0
 
-    # 1. Leghe europee principali e serie minori (mmz4281/2627)
     for league_code, (csv_code, league_name) in FD_UK_MAIN.items():
         text = _safe_get_text(f"https://www.football-data.co.uk/mmz4281/2627/{csv_code}.csv", use_std=True)
         if not text:
             continue
         reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
-        for idx, row in enumerate(reader):
+        for row in reader:
             h_team = (row.get("HomeTeam") or "").strip()
             a_team = (row.get("AwayTeam") or "").strip()
             hs_raw = (row.get("FTHG") or "").strip()
@@ -300,7 +303,6 @@ def fetch_football_data_uk_history(db):
             added += 1
         db.commit()
 
-    # 2. Altre leghe europee/USA (new/XXX.csv — filtra stagione 2026 o 2026/2027)
     for league_code, (csv_code, league_name) in FD_UK_EXTRA.items():
         text = _safe_get_text(f"https://www.football-data.co.uk/new/{csv_code}.csv", use_std=True)
         if not text:
@@ -345,34 +347,50 @@ def fetch_football_data_uk_history(db):
     logger.info("Football-Data.co.uk: archiviate %d nuove partite reali 2026/27.", added)
 
 
-# --- MOTORE 2: UNDERSTAT + OPENLIGADB (MARCATORI REALI SENZA API KEY!) ---
+# --- MOTORE 2: UNDERSTAT (AJAX + HTML) + OPENLIGADB (MARCATORI REALI SENZA API KEY) ---
+def _fetch_understat_players_for_league(u_slug: str) -> list[dict]:
+    """Prova prima l'endpoint AJAX ufficiale getLeagueData, poi il parsing HTML classico."""
+    ajax_headers = {
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": f"https://understat.com/league/{u_slug}/2026",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+    }
+    for use_std in (False, True):
+        data = _safe_get(
+            f"https://understat.com/getLeagueData/{u_slug}/2026",
+            headers=ajax_headers,
+            use_std=use_std,
+            log_err=use_std,
+        )
+        if data and isinstance(data, dict) and data.get("players"):
+            return data["players"]
+
+    # Fallback HTML classico
+    for use_std in (False, True):
+        html_text = _safe_get_text(f"https://understat.com/league/{u_slug}/2026", use_std=use_std)
+        if not html_text:
+            continue
+        m = re.search(r"var\s+playersData\s*=\s*JSON\.parse\('([^']+)'\)", html_text)
+        if m:
+            try:
+                return json.loads(codecs.decode(m.group(1), "unicode_escape"))
+            except Exception:
+                pass
+    return []
+
+
 def fetch_understat_scorers(db):
-    """Estrae i veri marcatori stagionali (gol, assist, presenze) per i Top 5 campionati europei da Understat."""
     saved = 0
     for league_code, u_slug in UNDERSTAT_LEAGUES.items():
-        html_text = _safe_get_text(f"https://understat.com/league/{u_slug}/2026", use_std=False)
-        if not html_text:
-            html_text = _safe_get_text(f"https://understat.com/league/{u_slug}/2026", use_std=True)
-        if not html_text:
+        players = _fetch_understat_players_for_league(u_slug)
+        if not players:
             continue
-
-        m = re.search(r"var\s+playersData\s*=\s*JSON\.parse\('([^']+)'\)", html_text)
-        if not m:
-            continue
-        try:
-            decoded = codecs.decode(m.group(1), "unicode_escape")
-            players = json.loads(decoded)
-        except Exception as e:
-            logger.warning("Errore parse Understat %s: %s", u_slug, e)
-            continue
-
         for p in players:
             goals = int(p.get("goals") or 0)
             xg = float(p.get("xG") or 0)
             if goals == 0 and xg < 0.8:
                 continue
             p_name = (p.get("player_name") or "").strip()[:120]
-            # Se un giocatore ha cambiato squadra, team_title contiene "TeamA,TeamB" -> prendi l'ultima
             t_name = (p.get("team_title") or "").split(",")[-1].strip()[:120]
             if not p_name or not t_name:
                 continue
@@ -393,7 +411,6 @@ def fetch_understat_scorers(db):
 
 
 def fetch_openligadb_scorers(db):
-    """Scarica marcatori reali di Bundesliga e 2. Bundesliga da OpenLigaDB (gratis, nessuna API key)."""
     for league_code, ol_code in (("ger.1", "bl1"), ("ger.2", "bl2")):
         data = _safe_get(f"https://api.openligadb.de/getgoalgetters/{ol_code}/2026", use_std=True)
         if not data or not isinstance(data, list):
@@ -414,7 +431,7 @@ def fetch_openligadb_scorers(db):
         db.commit()
 
 
-# --- MOTORE 3: FOOTBALL-DATA.ORG (se FOOTBALL_DATA_KEY è configurata, con rispetto rate-limit 10 req/min) ---
+# --- MOTORE 3: FOOTBALL-DATA.ORG (se FOOTBALL_DATA_KEY è configurata) ---
 def fetch_football_data_org(db, dates_iso: list[str]):
     if not FOOTBALL_DATA_KEY:
         return
@@ -427,35 +444,8 @@ def fetch_football_data_org(db, dates_iso: list[str]):
             if not fd_code:
                 continue
 
-            # 1. Classifiche
-            st_data = _safe_get(f"https://api.football-data.org/v4/competitions/{fd_code}/standings", headers=headers, use_std=True)
-            if st_data:
-                for st in st_data.get("standings", []):
-                    if st.get("type") != "TOTAL":
-                        continue
-                    for row in st.get("table", []):
-                        t_name = (row.get("team", {}).get("name") or "").strip()[:120]
-                        if not t_name:
-                            continue
-                        gp = int(row.get("playedGames") or 0)
-                        gf = float(row.get("goalsFor") or 0)
-                        ga = float(row.get("goalsAgainst") or 0)
-                        existing = db.query(TeamStat).filter_by(sport="football", league_code=l_cfg["code"], team_name=t_name).first()
-                        if not existing:
-                            existing = TeamStat(sport="football", league_code=l_cfg["code"], team_name=t_name)
-                            db.add(existing)
-                        existing.games_played = gp
-                        existing.wins = int(row.get("won") or 0)
-                        existing.draws = int(row.get("draw") or 0)
-                        existing.losses = int(row.get("lost") or 0)
-                        existing.points_for_avg = round(gf / gp, 2) if gp > 0 else 1.35
-                        existing.points_against_avg = round(ga / gp, 2) if gp > 0 else 1.25
-                        existing.rank = int(row.get("position") or 0) or None
-                        existing.updated_at = datetime.utcnow()
-            time.sleep(6.2)
-
-            # 2. Marcatori ufficiali
-            sc_data = _safe_get(f"https://api.football-data.org/v4/competitions/{fd_code}/scorers", params={"limit": 40}, headers=headers, use_std=True)
+            # 1. Marcatori ufficiali (priorità massima)
+            sc_data = _safe_get(f"https://api.football-data.org/v4/competitions/{fd_code}/scorers", params={"limit": 40}, headers=headers, use_std=True, log_err=True)
             if sc_data:
                 for item in sc_data.get("scorers", []):
                     p_name = (item.get("player", {}).get("name") or "").strip()[:120]
@@ -470,9 +460,10 @@ def fetch_football_data_org(db, dates_iso: list[str]):
                     ex_sc.assists = int(item.get("assists") or 0)
                     ex_sc.played_matches = int(item.get("playedMatches") or 0)
                     ex_sc.updated_at = datetime.utcnow()
+            db.commit()
             time.sleep(6.2)
 
-            # 3. Partite 7 giorni
+            # 2. Partite 7 giorni
             m_data = _safe_get(f"https://api.football-data.org/v4/competitions/{fd_code}/matches", params={"dateFrom": d_from, "dateTo": d_to}, headers=headers, use_std=True)
             if m_data:
                 for ev in m_data.get("matches", []):
@@ -509,9 +500,37 @@ def fetch_football_data_org(db, dates_iso: list[str]):
             time.sleep(6.2)
 
 
-# --- MOTORE 4: THESPORTSDB (con pausa anti-429) ---
+# --- MOTORE 4: THESPORTSDB (Calendario + Estrazione Marcatori diretta dai tabellini) ---
+def _record_goal_details(db, team_name: str, details_str: str):
+    """Estrae i nomi dei marcatori dal campo strHomeGoalDetails / strAwayGoalDetails di TheSportsDB."""
+    if not details_str:
+        return
+    t_key = normalize_team_key(team_name)
+    if not t_key:
+        return
+    # Formato tipico TSDB: "14': Lautaro Martinez; 67': Marcus Thuram (pen);"
+    parts = [p.strip() for p in details_str.split(";") if p.strip()]
+    seen_match = set()
+    for part in parts:
+        if "own goal" in part.lower() or "(og)" in part.lower():
+            continue
+        # Rimuove il minuto "14':" e note tra parentesi "(pen)"
+        name = re.sub(r"^\d+[\+\d]*'?:\s*", "", part)
+        name = re.sub(r"\([^)]*\)", "", name).strip()
+        if not name or len(name) < 3:
+            continue
+        rec = db.query(InternalPlayerStat).filter_by(sport="football", team_key=t_key, player_name=name[:120]).first()
+        if not rec:
+            rec = InternalPlayerStat(sport="football", team_key=t_key, team_name=team_name[:120], player_name=name[:120], goals=0, assists=0, matches_recorded=0)
+            db.add(rec)
+        rec.goals += 1
+        if name not in seen_match:
+            rec.matches_recorded += 1
+            seen_match.add(name)
+        rec.updated_at = datetime.utcnow()
+
+
 def fetch_tsdb_league(db, sport: str, league_code: str, country_code: str, league_name: str, tsdb_id: str, valid_dates: set[str]):
-    # Prossime partite
     next_data = _safe_get(
         f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/eventsnextleague.php",
         params={"id": tsdb_id},
@@ -522,7 +541,6 @@ def fetch_tsdb_league(db, sport: str, league_code: str, country_code: str, leagu
             _upsert_tsdb_event(db, sport, league_code, country_code, league_name, ev, valid_dates, is_past=False)
     time.sleep(0.35)
 
-    # Partite concluse recenti (utile soprattutto per Basket e Tennis dove non ci sono CSV)
     past_data = _safe_get(
         f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/eventspastleague.php",
         params={"id": tsdb_id},
@@ -553,7 +571,11 @@ def _upsert_tsdb_event(db, sport: str, league_code: str, country_code: str, leag
     is_final = has_score and (is_past or st_txt in ("FT", "MATCH FINISHED", "FINAL", "AOT"))
 
     if is_final:
-        _archive_finished_match(db, ext_id, sport, league_code, league_name, local_date, h_team, a_team, int(hs), int(as_))
+        is_new_archive = _archive_finished_match(db, ext_id, sport, league_code, league_name, local_date, h_team, a_team, int(hs), int(as_))
+        # Estrae i marcatori direttamente dal tabellino dell'evento (zero chiamate extra!)
+        if is_new_archive and sport == "football":
+            _record_goal_details(db, h_team, ev.get("strHomeGoalDetails") or "")
+            _record_goal_details(db, a_team, ev.get("strAwayGoalDetails") or "")
 
     if local_date not in valid_dates:
         return
@@ -631,16 +653,17 @@ def fetch_odds_api_events_complete(db, valid_dates: set[str]):
 
 
 # --- ARCHIVIO PERMANENTE & MOTORE STATISTICHE INTERNE ---
-def _archive_finished_match(db, external_id: str, sport: str, league_code: str, league_name: str, match_date: str, home: str, away: str, hs: int, as_: int):
+def _archive_finished_match(db, external_id: str, sport: str, league_code: str, league_name: str, match_date: str, home: str, away: str, hs: int, as_: int) -> bool:
+    """Archivia il match concluso. Restituisce True se è un nuovo inserimento."""
     existing = db.query(MatchHistory).filter_by(external_id=external_id).first()
     if existing:
         existing.home_score = hs
         existing.away_score = as_
-        return
+        return False
     same_day = db.query(MatchHistory).filter_by(sport=sport, match_date=match_date).all()
     for s in same_day:
         if teams_match(s.home_team, home) and teams_match(s.away_team, away):
-            return
+            return False
     db.add(MatchHistory(
         external_id=external_id,
         sport=sport,
@@ -651,52 +674,9 @@ def _archive_finished_match(db, external_id: str, sport: str, league_code: str, 
         away_team=away[:120],
         home_score=hs,
         away_score=as_,
-        timeline_checked=False,
+        timeline_checked=True,
     ))
-
-
-def harvest_internal_scorers_from_history(db):
-    unchecked = (
-        db.query(MatchHistory)
-        .filter_by(sport="football", timeline_checked=False)
-        .order_by(MatchHistory.match_date.desc())
-        .limit(15)
-        .all()
-    )
-    for mh in unchecked:
-        mh.timeline_checked = True
-        if not mh.external_id.startswith("tsdb_"):
-            continue
-        tsdb_ev_id = mh.external_id.replace("tsdb_", "")
-        data = _safe_get(
-            f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/lookuptimeline.php",
-            params={"id": tsdb_ev_id},
-            use_std=True,
-        )
-        time.sleep(0.4)
-        if not data or not data.get("timeline"):
-            continue
-
-        scored_in_match = set()
-        for item in data["timeline"]:
-            ev_type = (item.get("strTimeline") or "").lower()
-            detail = (item.get("strTimelineDetail") or "").lower()
-            if "goal" not in ev_type or "own goal" in detail:
-                continue
-            p_name = (item.get("strPlayer") or "").strip()[:120]
-            t_name = (item.get("strTeam") or "").strip()[:120]
-            if not p_name or not t_name:
-                continue
-            t_key = normalize_team_key(t_name)
-            rec = db.query(InternalPlayerStat).filter_by(sport="football", team_key=t_key, player_name=p_name).first()
-            if not rec:
-                rec = InternalPlayerStat(sport="football", team_key=t_key, team_name=t_name, player_name=p_name, goals=0, assists=0, matches_recorded=0)
-                db.add(rec)
-            rec.goals += 1
-            if (t_key, p_name) not in scored_in_match:
-                rec.matches_recorded += 1
-                scored_in_match.add((t_key, p_name))
-            rec.updated_at = datetime.utcnow()
+    return True
 
 
 def rebuild_internal_team_stats(db):
@@ -788,25 +768,14 @@ def _fetch_tsdb_squad(db, sport: str, league_code: str, team_name: str, team_id:
             return data_cached
 
     players_raw = []
-    if team_id and team_id.isdigit():
-        d = _safe_get(f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/lookup_all_players.php", params={"id": team_id}, use_std=True)
+    clean_name = normalize_team_key(team_name)
+    for query_name in (team_name, clean_name):
+        if not query_name or len(query_name) < 3:
+            continue
+        d = _safe_get(f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/searchplayers.php", params={"t": query_name}, use_std=True)
         if d and d.get("player"):
             players_raw = d["player"]
-
-    if not players_raw:
-        clean_name = normalize_team_key(team_name)
-        for query_name in (team_name, clean_name):
-            if not query_name or len(query_name) < 3:
-                continue
-            d = _safe_get(f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/searchteams.php", params={"t": query_name}, use_std=True)
-            teams_found = (d or {}).get("teams") or []
-            if teams_found:
-                tid = teams_found[0].get("idTeam")
-                if tid:
-                    dp = _safe_get(f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/lookup_all_players.php", params={"id": tid}, use_std=True)
-                    if dp and dp.get("player"):
-                        players_raw = dp["player"]
-                        break
+            break
 
     out = []
     for p in players_raw:
@@ -821,7 +790,6 @@ def _fetch_tsdb_squad(db, sport: str, league_code: str, team_name: str, team_id:
             continue
         out.append({"name": name, "pos": pos or "Player"})
 
-    # Salva in cache SOLO se ha trovato davvero giocatori!
     if out:
         if not cached:
             cached = PlayerCache(sport=sport, league_code=league_code, team_id=cache_key)
@@ -833,12 +801,10 @@ def _fetch_tsdb_squad(db, sport: str, league_code: str, team_name: str, team_id:
 
 
 def get_football_team_scorers(db, league_code: str, team_name: str, team_id: str = "") -> list[dict]:
-    """Combina: 1) Understat / Football-Data marcatori reali, 2) Archivio Interno Bot, 3) Rosa Reale."""
     merged = {}
 
-    # 1. Marcatori ESTERNI reali (cerca in TUTTA la tabella ExternalScorer così funziona anche in Coppa/Champions!)
-    ext_rows = db.query(ExternalScorer).all()
-    for r in ext_rows:
+    # 1. Marcatori ESTERNI reali (Understat / Football-Data.org / OpenLigaDB)
+    for r in db.query(ExternalScorer).all():
         if teams_match(r.team_name, team_name):
             k = r.player_name.lower()
             if k not in merged or r.goals > merged[k]["ext_goals"]:
@@ -851,7 +817,7 @@ def get_football_team_scorers(db, league_code: str, team_name: str, team_id: str
                     "source": "Esterno",
                 }
 
-    # 2. Marcatori INTERNI registrati dal bot
+    # 2. Marcatori INTERNI registrati dal bot dai tabellini
     t_key = normalize_team_key(team_name)
     for r in db.query(InternalPlayerStat).filter_by(sport="football").all():
         if teams_match(r.team_name, team_name) or r.team_key == t_key:
@@ -868,7 +834,7 @@ def get_football_team_scorers(db, league_code: str, team_name: str, team_id: str
                     "source": "Archivio Bot",
                 }
 
-    # 3. Se abbiamo meno di 4 giocatori, integra con la rosa reale TheSportsDB
+    # 3. Fallback rosa reale TheSportsDB
     if len(merged) < 4:
         squad = _fetch_tsdb_squad(db, "football", league_code, team_name, team_id)
         for p in squad:
@@ -1023,39 +989,47 @@ def run_diagnostics() -> str:
     finally:
         db.close()
 
-    csv_ok = _safe_get_text("https://www.football-data.co.uk/mmz4281/2627/I1.csv", use_std=True)
-    csv_rows = len(csv_ok.splitlines()) - 1 if csv_ok else 0
+    # Test Understat AJAX
+    u_players = _fetch_understat_players_for_league("Serie_A")
+    # Test TheSportsDB searchplayers
+    ts_p = _safe_get(f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/searchplayers.php", params={"t": "Atalanta"}, use_std=True)
+    ts_p_cnt = len((ts_p or {}).get("player") or [])
 
-    u_html = _safe_get_text("https://understat.com/league/Serie_A/2026", use_std=False)
-    u_ok = "playersData" in (u_html or "")
-
+    sync_lbl = "⏳ IN CORSO" if SYNC_STATUS["running"] else f"✅ Pronto (ultimo: {SYNC_STATUS['last_finished'] or 'mai'})"
     return (
-        f"🛠 <b>DIAGNOSTICA BOT &amp; FONTI</b> (Data: <code>{today}</code>)\n"
-        f"• Football-Data.co.uk Serie A CSV: <code>{csv_rows}</code> gare 26/27\n"
-        f"• Understat Marcatori Serie A: <code>{'OK' if u_ok else 'BLOCCATO'}</code>\n"
+        f"🛠 <b>DIAGNOSTICA BOT &amp; FONTI</b>\n"
+        f"• Stato Sync: <b>{sync_lbl}</b>\n"
+        f"• Data server: <code>{today}</code>\n"
+        f"• Understat Serie A (Marcatori): <code>{len(u_players)}</code> giocatori\n"
+        f"• TheSportsDB Rosa Atalanta: <code>{ts_p_cnt}</code> giocatori\n"
         f"• Chiave Odds API: <code>{'ATTIVA' if ODDS_API_KEY else 'NO'}</code>\n"
         f"• Chiave Football-Data.org: <code>{'ATTIVA' if FOOTBALL_DATA_KEY else 'NO'}</code>\n\n"
         f"🧠 <b>Stato Database:</b>\n"
         f"• Archivio Permanente: <code>{h_cnt}</code> gare\n"
-        f"• Squadre Interne: <code>{it_cnt}</code> | Marcatori Esterni: <code>{es_cnt}</code> | Interni: <code>{ip_cnt}</code>"
+        f"• Squadre Interne: <code>{it_cnt}</code>\n"
+        f"• Marcatori Esterni: <code>{es_cnt}</code> | Interni: <code>{ip_cnt}</code>"
     )
 
 
 def sync_all_data() -> dict:
-    logger.info("Avvio sincronizzazione completa + CSV stagione 26/27 + Understat marcatori...")
+    if not _SYNC_LOCK.acquire(blocking=False):
+        return {"already_running": True}
+
+    SYNC_STATUS["running"] = True
+    SYNC_STATUS["started_at"] = datetime.now(TZ).strftime("%H:%M:%S")
+    logger.info("Avvio sincronizzazione completa + CSV stagione 26/27 + Marcatori...")
     db = SessionLocal()
     try:
         today_local = datetime.now(TZ).date()
         dates_iso = [(today_local + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(-1, ROLLING_DAYS)]
         valid_dates = set(dates_iso)
 
-        # Pulisce calendario rolling vecchio (>3 gg) e eventuali PlayerCache vuote
         cutoff_str = (today_local - timedelta(days=3)).strftime("%Y-%m-%d")
         db.query(Match).filter(Match.match_date < cutoff_str).delete()
         db.query(PlayerCache).filter(PlayerCache.players_json == "[]").delete()
         db.commit()
 
-        # 1. Football-Data.co.uk CSV (popola SUBITO migliaia di partite reali 2026/27 per 28 leghe!)
+        # 1. Football-Data.co.uk CSV
         try:
             fetch_football_data_uk_history(db)
         except Exception as e:
@@ -1077,7 +1051,7 @@ def sync_all_data() -> dict:
             db.rollback()
             logger.warning("Errore Football-Data.org: %s", e)
 
-        # 4. TheSportsDB (calendario 7 giorni + risultati recenti basket/calcio/tennis)
+        # 4. TheSportsDB (calendario 7 giorni + risultati + marcatori tabellini)
         for sport, leagues_map in TSDB_LEAGUES.items():
             for l_code, (c_code, l_name, tsdb_id) in leagues_map.items():
                 try:
@@ -1087,7 +1061,7 @@ def sync_all_data() -> dict:
                     db.rollback()
                     logger.warning("Errore TSDB %s: %s", l_code, e)
 
-        # 5. The Odds API /events (0 crediti) per completare i 7 giorni
+        # 5. The Odds API /events (0 crediti)
         try:
             fetch_odds_api_events_complete(db, valid_dates)
             db.commit()
@@ -1095,16 +1069,15 @@ def sync_all_data() -> dict:
             db.rollback()
             logger.warning("Errore Odds Events: %s", e)
 
-        # 6. Ricostruzione Statistiche Interne (Squadre + Marcatori) dall'Archivio Permanente
+        # 6. Ricostruzione Statistiche Interne
         try:
             rebuild_internal_team_stats(db)
-            harvest_internal_scorers_from_history(db)
             db.commit()
         except Exception as e:
             db.rollback()
             logger.warning("Errore ricostruzione stats interne: %s", e)
 
-        # 7. Post-sync: Back-to-Back, Quote Reali, Verifica ROI
+        # 7. Post-sync
         try:
             detect_basketball_b2b(db)
             fetch_real_odds(db)
@@ -1120,9 +1093,14 @@ def sync_all_data() -> dict:
             "tennis": db.query(Match).filter_by(sport="tennis").count(),
             "history": db.query(MatchHistory).count(),
             "int_teams": db.query(InternalTeamStat).count(),
+            "ext_scorers": db.query(ExternalScorer).count(),
             "int_players": db.query(InternalPlayerStat).count(),
         }
+        SYNC_STATUS["last_counts"] = counts
+        SYNC_STATUS["last_finished"] = datetime.now(TZ).strftime("%H:%M:%S")
         logger.info("Sincronizzazione completata! %s", counts)
         return counts
     finally:
+        SYNC_STATUS["running"] = False
+        _SYNC_LOCK.release()
         db.close()
