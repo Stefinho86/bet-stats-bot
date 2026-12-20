@@ -1,10 +1,10 @@
 import asyncio
 import html
-import json
 import logging
 from datetime import datetime, time, timedelta
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
 
 from config import BOT_TOKEN, ADMIN_CHAT_ID, LEAGUES_CONFIG, TZ, ROLLING_DAYS
@@ -12,13 +12,40 @@ from database import (
     init_db, SessionLocal, Match, TeamStat, ExternalScorer,
     MatchHistory, InternalTeamStat, InternalPlayerStat, Prediction
 )
-from fetchers import sync_all_data, run_diagnostics
+from fetchers import sync_all_data, run_diagnostics, SYNC_STATUS
 from engine import (
     analyze_match, analyze_football_scorers, analyze_basketball_players, format_match_stats_comparison
 )
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+async def _safe_edit(q, text: str, reply_markup=None, parse_mode="HTML"):
+    try:
+        await q.edit_message_text(text, parse_mode=parse_mode, reply_markup=reply_markup)
+    except BadRequest as e:
+        if "Message is not modified" not in str(e):
+            raise
+
+
+def _sync_banner() -> str:
+    if SYNC_STATUS["running"]:
+        return f"⏳ <b>SCARICAMENTO DATI IN CORSO</b> (avviato alle {SYNC_STATUS['started_at']})... Attendi la fine per i dati completi!\n\n"
+    if SYNC_STATUS["last_finished"]:
+        return f"✅ <i>Dati pronti (aggiornati alle {SYNC_STATUS['last_finished']})</i>\n\n"
+    return ""
+
+
+def _format_sync_done(counts: dict) -> str:
+    return (
+        "✅ <b>Scaricamento completato! Il bot è pronto all'uso.</b>\n\n"
+        f"📅 <b>Calendario 7 giorni:</b>\n"
+        f"   • ⚽ Calcio: <b>{counts.get('football', 0)}</b> | 🏀 Basket: <b>{counts.get('basketball', 0)}</b> | 🎾 Tennis: <b>{counts.get('tennis', 0)}</b>\n"
+        f"🧠 <b>Archivio &amp; Marcatori:</b>\n"
+        f"   • Gare archiviate: <b>{counts.get('history', 0)}</b> | Squadre: <b>{counts.get('int_teams', 0)}</b>\n"
+        f"   • Marcatori Esterni: <b>{counts.get('ext_scorers', 0)}</b> | Interni: <b>{counts.get('int_players', 0)}</b>"
+    )
 
 
 def format_match_card(match: Match, analysis: dict) -> str:
@@ -63,6 +90,10 @@ def main_menu_kb():
     buttons.append([
         InlineKeyboardButton("📊 Stats (Esterne & Interne)", callback_data="st|menu"),
     ])
+    buttons.append([
+        InlineKeyboardButton("🔄 Sync Dati", callback_data="cmd|sync"),
+        InlineKeyboardButton("🛠 Debug", callback_data="cmd|debug"),
+    ])
     return InlineKeyboardMarkup(buttons)
 
 
@@ -89,27 +120,30 @@ def _build_stats_hub_text() -> str:
         db.close()
 
     return (
+        f"{_sync_banner()}"
         "📊 <b>CENTRO STATISTICHE (Esterne &amp; Interne)</b>\n\n"
         f"🧠 <b>Database Interno (registrato dal bot):</b>\n"
         f"   • Partite concluse archiviate: <code>{h_cnt}</code>\n"
         f"   • Squadre profilate: <code>{it_cnt}</code> | Marcatori registrati: <code>{ip_cnt}</code>\n\n"
         f"🌐 <b>Database Esterno (API):</b>\n"
         f"   • Squadre con medie stagionali: <code>{et_cnt}</code>\n"
-        f"   • Capocannonieri esterni: <code>{es_cnt}</code>\n\n"
-        "<i>Il motore combina entrambi i database: più partite vengono archiviate, più aumenta il peso dei dati interni.</i>"
+        f"   • Capocannonieri esterni: <code>{es_cnt}</code>"
     )
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
-        "👋 <b>Benvenuto nel tuo Bet Stats Bot!</b>\n\n"
-        "Calendario rolling sui <b>prossimi 7 giorni</b> + <b>Archivio Statistiche Interno</b> che cresce ogni giorno:\n"
+def _home_text() -> str:
+    return (
+        f"{_sync_banner()}"
+        "👋 <b>Bet Stats Bot — Menu Principale</b>\n\n"
         "• ⚽ <b>Calcio</b>: 18 paesi, coppe, UEFA, FIFA + <i>Probabili Marcatori</i>\n"
         "• 🏀 <b>Basket</b>: NBA, Italia, Coppe Europee + <i>Giocatori (Punti/Rimbalzi/Stoppate)</i>\n"
         "• 🎾 <b>Tennis</b>: Grand Slam, ATP, WTA, Challenger\n\n"
         "Scegli una sezione:"
     )
-    await update.message.reply_text(text, parse_mode="HTML", reply_markup=main_menu_kb())
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(_home_text(), parse_mode="HTML", reply_markup=main_menu_kb())
 
 
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -117,21 +151,34 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Sincronizzazione 7 giorni + aggiornamento Archivio Interno in corso...")
-    counts = await asyncio.to_thread(sync_all_data)
-    await msg.edit_text(
-        f"✅ <b>Dati e Archivio aggiornati!</b>\n"
-        f"⚽ Calcio: <b>{counts.get('football', 0)}</b> | 🏀 Basket: <b>{counts.get('basketball', 0)}</b> | 🎾 Tennis: <b>{counts.get('tennis', 0)}</b>\n"
-        f"🧠 Archivio Permanente: <b>{counts.get('history', 0)}</b> gare | <b>{counts.get('int_teams', 0)}</b> squadre | <b>{counts.get('int_players', 0)}</b> marcatori\n\n"
-        f"Usa /start per navigare o /stats per consultare i database.",
-        parse_mode="HTML",
-    )
+    if SYNC_STATUS["running"]:
+        txt = f"⏳ <b>Scaricamento già in corso</b> (avviato alle {SYNC_STATUS['started_at']}).\nAttendi il messaggio di completamento!"
+        if update.message:
+            await update.message.reply_text(txt, parse_mode="HTML", reply_markup=main_menu_kb())
+        else:
+            await _safe_edit(update.callback_query, txt, reply_markup=main_menu_kb())
+        return
+
+    wait_txt = "⏳ <b>Scaricamento dati in corso...</b>\nSto aggiornando calendario 7 giorni, Archivio Interno e Marcatori. Ti avviso appena ho finito!"
+    if update.message:
+        msg = await update.message.reply_text(wait_txt, parse_mode="HTML")
+        counts = await asyncio.to_thread(sync_all_data)
+        await msg.edit_text(_format_sync_done(counts), parse_mode="HTML", reply_markup=main_menu_kb())
+    else:
+        await _safe_edit(update.callback_query, wait_txt)
+        counts = await asyncio.to_thread(sync_all_data)
+        await _safe_edit(update.callback_query, _format_sync_done(counts), reply_markup=main_menu_kb())
 
 
 async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Eseguo diagnostica...")
-    report = await asyncio.to_thread(run_diagnostics)
-    await msg.edit_text(report, parse_mode="HTML")
+    if update.message:
+        msg = await update.message.reply_text("⏳ Eseguo diagnostica live...")
+        report = await asyncio.to_thread(run_diagnostics)
+        await msg.edit_text(report, parse_mode="HTML", reply_markup=main_menu_kb())
+    else:
+        await _safe_edit(update.callback_query, "⏳ Eseguo diagnostica live...")
+        report = await asyncio.to_thread(run_diagnostics)
+        await _safe_edit(update.callback_query, report, reply_markup=main_menu_kb())
 
 
 def _build_top_message() -> str:
@@ -140,7 +187,7 @@ def _build_top_message() -> str:
         today_str = datetime.now(TZ).strftime("%Y-%m-%d")
         matches = db.query(Match).filter_by(match_date=today_str, status="SCHEDULED").all()
         if not matches:
-            return "📭 Nessuna partita in programma oggi nel database. Lancia /sync per aggiornare."
+            return f"{_sync_banner()}📭 Nessuna partita in programma oggi nel database. Premi <b>🔄 Sync Dati</b> per aggiornare."
 
         scored = []
         for m in matches:
@@ -150,7 +197,7 @@ def _build_top_message() -> str:
         scored.sort(key=lambda x: x[0], reverse=True)
         top3 = scored[:3]
 
-        lines = [f"🔥 <b>TOP 3 PARTITE DI OGGI ({today_str})</b>\n<i>Gli scarti statistici più netti (Motore Ibrido):</i>\n"]
+        lines = [f"{_sync_banner()}🔥 <b>TOP 3 PARTITE DI OGGI ({today_str})</b>\n<i>Gli scarti statistici più netti (Motore Ibrido):</i>\n"]
         for idx, (_, m, res) in enumerate(top3, start=1):
             easy = res["picks"]["easy"]
             med = res["picks"]["medium"]
@@ -167,9 +214,9 @@ def _build_top_message() -> str:
 async def cmd_top(update: Update, context: ContextTypes.DEFAULT_TYPE):
     txt = _build_top_message()
     if update.message:
-        await update.message.reply_text(txt, parse_mode="HTML")
+        await update.message.reply_text(txt, parse_mode="HTML", reply_markup=main_menu_kb())
     else:
-        await update.callback_query.edit_message_text(txt, parse_mode="HTML", reply_markup=main_menu_kb())
+        await _safe_edit(update.callback_query, txt, reply_markup=main_menu_kb())
 
 
 def _build_roi_message() -> str:
@@ -198,9 +245,9 @@ def _build_roi_message() -> str:
 async def cmd_roi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     txt = _build_roi_message()
     if update.message:
-        await update.message.reply_text(txt, parse_mode="HTML")
+        await update.message.reply_text(txt, parse_mode="HTML", reply_markup=main_menu_kb())
     else:
-        await update.callback_query.edit_message_text(txt, parse_mode="HTML", reply_markup=main_menu_kb())
+        await _safe_edit(update.callback_query, txt, reply_markup=main_menu_kb())
 
 
 def _run_scorers_sync(match_id: int) -> str:
@@ -228,7 +275,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = parts[0]
 
     if action == "home":
-        await q.edit_message_text("🏟 Scegli uno sport:", reply_markup=main_menu_kb())
+        await _safe_edit(q, _home_text(), reply_markup=main_menu_kb())
         return
 
     if action == "cmd":
@@ -236,14 +283,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await cmd_top(update, context)
         elif parts[1] == "roi":
             await cmd_roi(update, context)
+        elif parts[1] == "sync":
+            await cmd_sync(update, context)
+        elif parts[1] == "debug":
+            await cmd_debug(update, context)
         return
 
-    # --- SEZIONE CONSULTAZIONE STATISTICHE ESTERNE & INTERNE ---
     if action == "st":
         sub = parts[1]
         back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Centro Statistiche", callback_data="st|menu")]])
         if sub == "menu":
-            await q.edit_message_text(_build_stats_hub_text(), parse_mode="HTML", reply_markup=stats_hub_kb())
+            await _safe_edit(q, _build_stats_hub_text(), reply_markup=stats_hub_kb())
             return
 
         db = SessionLocal()
@@ -259,7 +309,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 title = "⚽ CALCIO" if sport == "football" else "🏀 BASKET"
                 if not rows:
-                    txt = f"🧠 <b>ARCHIVIO INTERNO — {title}</b>\n\nAncora nessuna partita conclusa archiviata. Lancia /sync per popolare."
+                    txt = f"🧠 <b>ARCHIVIO INTERNO — {title}</b>\n\nAncora nessuna partita conclusa archiviata. Premi 🔄 Sync Dati."
                 else:
                     lines = [f"🧠 <b>ARCHIVIO INTERNO — {title} (Top 15 Squadre)</b>\n"]
                     for r in rows:
@@ -269,7 +319,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             f"Media <code>{r.gf_avg:.2f}</code>/<code>{r.ga_avg:.2f}</code> | <code>{r.recent_form}</code>{extra}"
                         )
                     txt = "\n".join(lines)
-                await q.edit_message_text(txt, parse_mode="HTML", reply_markup=back_kb)
+                await _safe_edit(q, txt, reply_markup=back_kb)
                 return
 
             if sub == "int_pl":
@@ -281,13 +331,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     .all()
                 )
                 if not rows:
-                    txt = "⚽ <b>MARCATORI INTERNI (Archivio Bot)</b>\n\nNessun gol ancora registrato nei tabellini archiviati. Più giornate passano, più questa classifica si popolerà automaticamente!"
+                    txt = "⚽ <b>MARCATORI INTERNI (Archivio Bot)</b>\n\nNessun gol ancora registrato nei tabellini archiviati."
                 else:
                     lines = ["⚽ <b>TOP MARCATORI REGISTRATI DAL BOT</b>\n"]
                     for idx, r in enumerate(rows, start=1):
                         lines.append(f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <code>{r.goals}</code> gol")
                     txt = "\n".join(lines)
-                await q.edit_message_text(txt, parse_mode="HTML", reply_markup=back_kb)
+                await _safe_edit(q, txt, reply_markup=back_kb)
                 return
 
             if sub == "ext":
@@ -300,7 +350,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     .all()
                 )
                 if not rows:
-                    txt = "🌐 <b>STATISTICHE ESTERNE</b>\n\nNessuna classifica esterna trovata. Lancia /sync (o aggiungi FOOTBALL_DATA_KEY su Railway)."
+                    txt = "🌐 <b>STATISTICHE ESTERNE</b>\n\nNessuna classifica esterna trovata (i dati principali sono comunque nell'Archivio Interno!)."
                 else:
                     lines = ["🌐 <b>TOP ATTACCHI (Statistiche Esterne)</b>\n"]
                     for r in rows:
@@ -308,21 +358,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             f"• <b>{html.escape(r.team_name)}</b> ({r.league_code}) — <code>{r.points_for_avg:.2f}</code> fatti / <code>{r.points_against_avg:.2f}</code> subiti ({r.games_played}G)"
                         )
                     txt = "\n".join(lines)
-                await q.edit_message_text(txt, parse_mode="HTML", reply_markup=back_kb)
+                await _safe_edit(q, txt, reply_markup=back_kb)
                 return
 
             if sub == "ext_sc":
                 rows = db.query(ExternalScorer).order_by(ExternalScorer.goals.desc()).limit(20).all()
                 if not rows:
-                    txt = "🌐 <b>CAPOCANNONIERI ESTERNI</b>\n\nPer popolare questa sezione con i gol ufficiali stagionali aggiungi la chiave gratuita <code>FOOTBALL_DATA_KEY</code> su Railway e lancia /sync."
+                    txt = "🌐 <b>CAPOCANNONIERI ESTERNI</b>\n\nAncora vuoti. Premi 🔄 Sync Dati (oppure aggiungi <code>FOOTBALL_DATA_KEY</code> gratis su Railway)."
                 else:
-                    lines = ["🌐 <b>TOP CAPOCANNONIERI ESTERNI (Football-Data)</b>\n"]
+                    lines = ["🌐 <b>TOP CAPOCANNONIERI ESTERNI</b>\n"]
                     for idx, r in enumerate(rows, start=1):
                         lines.append(
                             f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <code>{r.goals}</code>G / <code>{r.assists}</code>A"
                         )
                     txt = "\n".join(lines)
-                await q.edit_message_text(txt, parse_mode="HTML", reply_markup=back_kb)
+                await _safe_edit(q, txt, reply_markup=back_kb)
                 return
         finally:
             db.close()
@@ -339,8 +389,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 row.append(InlineKeyboardButton(items[i + 1][1]["label"], callback_data=f"ct|{sport}|{items[i + 1][0]}"))
             kb.append(row)
         kb.append([InlineKeyboardButton("⬅️ Menu Principale", callback_data="home")])
-        await q.edit_message_text(
-            f"{LEAGUES_CONFIG[sport]['label']} — Seleziona Paese / Competizione:",
+        await _safe_edit(
+            q,
+            f"{_sync_banner()}{LEAGUES_CONFIG[sport]['label']} — Seleziona Paese / Competizione:",
             reply_markup=InlineKeyboardMarkup(kb),
         )
         return
@@ -353,7 +404,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for l in c_cfg["leagues"]
         ]
         kb.append([InlineKeyboardButton("⬅️ Indietro", callback_data=f"sp|{sport}")])
-        await q.edit_message_text(
+        await _safe_edit(
+            q,
             f"{c_cfg['label']} — Seleziona Campionato / Coppa:",
             reply_markup=InlineKeyboardMarkup(kb),
         )
@@ -375,7 +427,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 label = f"📅 {d.strftime('%a %d/%m')} ({cnt} gare)"
                 kb.append([InlineKeyboardButton(label, callback_data=f"dy|{sport}|{c_code}|{league_code}|{d_str}")])
             kb.append([InlineKeyboardButton("⬅️ Indietro", callback_data=f"ct|{sport}|{c_code}")])
-            await q.edit_message_text("Seleziona il giorno (prossimi 7 giorni):", reply_markup=InlineKeyboardMarkup(kb))
+            await _safe_edit(q, "Seleziona il giorno (prossimi 7 giorni):", reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
@@ -391,11 +443,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if not matches:
                 kb = [[InlineKeyboardButton("⬅️ Cambia Giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")]]
-                await q.edit_message_text(
-                    f"Nessuna partita in programma il <code>{d_str}</code>.",
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(kb),
-                )
+                await _safe_edit(q, f"Nessuna partita in programma il <code>{d_str}</code>.", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
             kb = [
@@ -403,11 +451,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 for m in matches[:25]
             ]
             kb.append([InlineKeyboardButton("⬅️ Cambia Giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")])
-            await q.edit_message_text(
-                f"📅 Partite del <b>{d_str}</b> — clicca per statistiche e 3 scommesse:",
-                parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup(kb),
-            )
+            await _safe_edit(q, f"📅 Partite del <b>{d_str}</b> — clicca per statistiche e 3 scommesse:", reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
@@ -419,7 +463,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             m = db.query(Match).filter_by(id=match_id).first()
             if not m:
-                await q.edit_message_text("Partita non più disponibile.", reply_markup=main_menu_kb())
+                await _safe_edit(q, "Partita non più disponibile.", reply_markup=main_menu_kb())
                 return
             analysis = analyze_match(db, m, save_predictions=True)
             card = format_match_card(m, analysis)
@@ -433,7 +477,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb.append([InlineKeyboardButton("📊 Stats Esterne vs Interne", callback_data=f"ms|{m.id}|{c_code}")])
             kb.append([InlineKeyboardButton("⬅️ Torna alle partite", callback_data=f"dy|{m.sport}|{c_code}|{back_league}|{m.match_date}")])
             kb.append([InlineKeyboardButton("🏠 Menu Principale", callback_data="home")])
-            await q.edit_message_text(card, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+            await _safe_edit(q, card, reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
@@ -451,42 +495,80 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("⬅️ Torna alla Scheda Partita", callback_data=f"mt|{match_id}|{c_code}")],
             [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
         ]
-        await q.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action == "sc":
         match_id = int(parts[1])
         c_code = parts[2] if len(parts) > 2 else "it"
-        await q.edit_message_text("⏳ Analisi probabili marcatori (Esterne + Interne + Rosa) in corso...")
+        await _safe_edit(q, "⏳ Analisi probabili marcatori in corso...")
         txt = await asyncio.to_thread(_run_scorers_sync, match_id)
         kb = [
             [InlineKeyboardButton("⬅️ Torna alla Scheda Partita", callback_data=f"mt|{match_id}|{c_code}")],
             [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
         ]
-        await q.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action == "pl":
         match_id = int(parts[1])
         c_code = parts[2] if len(parts) > 2 else "us"
-        await q.edit_message_text("⏳ Calcolo proiezioni Punti, Rimbalzi e Stoppate in corso...")
+        await _safe_edit(q, "⏳ Calcolo proiezioni Punti, Rimbalzi e Stoppate in corso...")
         txt = await asyncio.to_thread(_run_bask_players_sync, match_id)
         kb = [
             [InlineKeyboardButton("⬅️ Torna alla Scheda Partita", callback_data=f"mt|{match_id}|{c_code}")],
             [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
         ]
-        await q.edit_message_text(txt, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
 
 
+# --- JOB AUTOMATICI CON AVVISI DI INIZIO E FINE SCARICAMENTO ---
 async def job_daily_sync(context: ContextTypes.DEFAULT_TYPE):
-    await asyncio.to_thread(sync_all_data)
+    notify_msg = None
+    if ADMIN_CHAT_ID:
+        try:
+            notify_msg = await context.bot.send_message(
+                chat_id=int(ADMIN_CHAT_ID),
+                text="⏳ <b>Scaricamento dati in corso...</b>\nAttendi il messaggio di conferma prima di usare il bot.",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.warning("Impossibile inviare avvio sync a ADMIN_CHAT_ID: %s", e)
+
+    counts = await asyncio.to_thread(sync_all_data)
+    if counts.get("already_running"):
+        return
+
+    done_txt = _format_sync_done(counts)
+    if notify_msg:
+        try:
+            await notify_msg.edit_text(done_txt, parse_mode="HTML", reply_markup=main_menu_kb())
+        except Exception:
+            pass
+    elif ADMIN_CHAT_ID:
+        try:
+            await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=done_txt, parse_mode="HTML", reply_markup=main_menu_kb())
+        except Exception:
+            pass
 
 
 async def job_morning_top(context: ContextTypes.DEFAULT_TYPE):
     if not ADMIN_CHAT_ID:
         return
     txt = _build_top_message()
-    await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=txt, parse_mode="HTML")
+    await context.bot.send_message(chat_id=int(ADMIN_CHAT_ID), text=txt, parse_mode="HTML", reply_markup=main_menu_kb())
+
+
+async def post_init(app: Application):
+    """Registra il menu comandi nativo in basso a sinistra nella chat Telegram."""
+    await app.bot.set_my_commands([
+        BotCommand("start", "Menu principale (Sport e Campionati)"),
+        BotCommand("top", "Top 3 partite migliori di oggi"),
+        BotCommand("stats", "Centro Statistiche (Esterne & Interne)"),
+        BotCommand("roi", "Rendimento storico del bot (ROI)"),
+        BotCommand("sync", "Aggiorna subito tutti i dati"),
+        BotCommand("debug", "Diagnostica API e stato database"),
+    ])
 
 
 def main():
@@ -495,7 +577,7 @@ def main():
         return
 
     init_db()
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CommandHandler("sync", cmd_sync))
