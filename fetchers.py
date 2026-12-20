@@ -8,7 +8,7 @@ from database import SessionLocal, Match, TeamStat, PlayerCache, Prediction
 
 logger = logging.getLogger(__name__)
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "Mozilla/5.0 (BetStatsBot/3.0)"})
+HTTP.headers.update({"User-Agent": "Mozilla/5.0 (BetStatsBot/3.1)"})
 
 SLAM_KEYWORDS = ("australian open", "french open", "roland garros", "wimbledon", "us open")
 
@@ -59,15 +59,17 @@ def fetch_espn_standings(db, sport: str, league_code: str):
 
     children = data.get("children", [])
     groups = children if children else [data]
+    seen_teams = set()
 
     for grp in groups:
         entries = grp.get("standings", {}).get("entries", [])
         for idx, entry in enumerate(entries, start=1):
-            team_name = entry.get("team", {}).get("displayName")
-            if not team_name:
+            team_name = (entry.get("team", {}).get("displayName") or "").strip()[:120]
+            if not team_name or team_name in seen_teams:
                 continue
-            stats_map = {s.get("name"): s.get("value", 0) for s in entry.get("stats", [])}
+            seen_teams.add(team_name)
 
+            stats_map = {s.get("name"): s.get("value", 0) for s in entry.get("stats", [])}
             gp = int(stats_map.get("gamesPlayed", 0) or 0)
             wins = int(stats_map.get("wins", 0) or 0)
             draws = int(stats_map.get("ties", 0) or 0)
@@ -108,7 +110,7 @@ def fetch_espn_matches(db, sport: str, country_code: str, league_cfg: dict, date
     league_name = league_cfg["name"]
     espn_sport = "soccer" if sport == "football" else sport
 
-    if sport in ("football", "basketball"):
+    if sport == "football":
         date_range = f"{dates[0]}-{dates[-1]}"
         url = f"https://site.api.espn.com/apis/site/v2/sports/{espn_sport}/{league_code}/scoreboard"
         data = _safe_get(url, params={"dates": date_range, "limit": 250})
@@ -117,13 +119,17 @@ def fetch_espn_matches(db, sport: str, country_code: str, league_cfg: dict, date
                 _upsert_team_event(db, sport, country_code, league_code, league_name, event)
         return
 
+    # NBA e Tennis: chiamata per singolo giorno (più affidabile su ESPN)
     for d_str in dates:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/tennis/{league_code}/scoreboard"
+        url = f"https://site.api.espn.com/apis/site/v2/sports/{espn_sport}/{league_code}/scoreboard"
         data = _safe_get(url, params={"dates": d_str})
         if not data:
             continue
         for event in data.get("events", []):
-            _upsert_tennis_event(db, country_code, league_code, league_name, event)
+            if sport == "tennis":
+                _upsert_tennis_event(db, country_code, league_code, league_name, event)
+            else:
+                _upsert_team_event(db, sport, country_code, league_code, league_name, event)
 
 
 def _upsert_team_event(db, sport: str, country_code: str, league_code: str, league_name: str, event: dict):
@@ -138,8 +144,8 @@ def _upsert_team_event(db, sport: str, country_code: str, league_code: str, leag
     home = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
     away = next((c for c in competitors if c.get("homeAway") == "away"), competitors[1])
 
-    ev_id = str(event.get("id", ""))
-    ext_id = f"{sport}_{league_code}_{ev_id}"
+    ev_id = str(event.get("id", ""))[:60]
+    ext_id = f"{sport}_{league_code}_{ev_id}"[:120]
     kickoff_utc, local_date = _parse_datetime(comp.get("date") or event.get("date"))
 
     status_type = comp.get("status", {}).get("type", {})
@@ -151,8 +157,8 @@ def _upsert_team_event(db, sport: str, country_code: str, league_code: str, leag
         except (TypeError, ValueError):
             return None
 
-    home_rec = home.get("records", [{}])[0].get("summary", "") if home.get("records") else ""
-    away_rec = away.get("records", [{}])[0].get("summary", "") if away.get("records") else ""
+    home_rec = (home.get("records", [{}])[0].get("summary") or "")[:40] if home.get("records") else ""
+    away_rec = (away.get("records", [{}])[0].get("summary") or "")[:40] if away.get("records") else ""
 
     match = db.query(Match).filter_by(external_id=ext_id).first()
     if not match:
@@ -161,19 +167,19 @@ def _upsert_team_event(db, sport: str, country_code: str, league_code: str, leag
 
     match.espn_event_id = ev_id
     match.sport = sport
-    match.country_code = country_code
-    match.league_code = league_code
-    match.league_name = league_name
+    match.country_code = country_code[:20]
+    match.league_code = league_code[:50]
+    match.league_name = league_name[:140]
     match.match_date = local_date
     match.kickoff_utc = kickoff_utc
-    match.home_team = home.get("team", {}).get("displayName", "TBD")
-    match.away_team = away.get("team", {}).get("displayName", "TBD")
-    match.home_team_id = str(home.get("team", {}).get("id", ""))
-    match.away_team_id = str(away.get("team", {}).get("id", ""))
+    match.home_team = (home.get("team", {}).get("displayName") or "TBD")[:120]
+    match.away_team = (away.get("team", {}).get("displayName") or "TBD")[:120]
+    match.home_team_id = str(home.get("team", {}).get("id") or "")[:60]
+    match.away_team_id = str(away.get("team", {}).get("id") or "")[:60]
     match.home_record = home_rec
     match.away_record = away_rec
-    match.home_form = home.get("form", "")
-    match.away_form = away.get("form", "")
+    match.home_form = (home.get("form") or "")[:20]
+    match.away_form = (away.get("form") or "")[:20]
     match.leaders_json = json.dumps(_extract_leaders(comp), ensure_ascii=False)
     match.status = status
     if status in ("LIVE", "FINAL"):
@@ -183,7 +189,7 @@ def _upsert_team_event(db, sport: str, country_code: str, league_code: str, leag
 
 
 def _upsert_tennis_event(db, country_code: str, league_code: str, league_name: str, event: dict):
-    tournament_name = event.get("name", league_name)
+    tournament_name = event.get("name") or league_name
     t_low = tournament_name.lower()
     is_slam = any(k in t_low for k in SLAM_KEYWORDS)
 
@@ -213,7 +219,7 @@ def _upsert_tennis_event(db, country_code: str, league_code: str, league_name: s
         if not p1_name or not p2_name or "TBD" in (p1_name, p2_name):
             continue
 
-        ext_id = f"tennis_{league_code}_{comp.get('id')}"
+        ext_id = f"tennis_{league_code}_{comp.get('id')}"[:120]
         kickoff_utc, local_date = _parse_datetime(comp.get("date") or event.get("date"))
         status_type = comp.get("status", {}).get("type", {})
         status = "FINAL" if status_type.get("completed") else ("LIVE" if status_type.get("state") == "in" else "SCHEDULED")
@@ -227,13 +233,13 @@ def _upsert_tennis_event(db, country_code: str, league_code: str, league_name: s
             db.add(match)
 
         match.sport = "tennis"
-        match.country_code = country_code
-        match.league_code = league_code
-        match.league_name = f"{league_code.upper()} - {tournament_name[:38]}"
+        match.country_code = country_code[:20]
+        match.league_code = league_code[:50]
+        match.league_name = f"{league_code.upper()} - {tournament_name[:38]}"[:140]
         match.match_date = local_date
         match.kickoff_utc = kickoff_utc
-        match.home_team = p1_name
-        match.away_team = p2_name
+        match.home_team = p1_name[:120]
+        match.away_team = p2_name[:120]
         match.home_rank = p1.get("curatedRank", {}).get("current") or 99
         match.away_rank = p2.get("curatedRank", {}).get("current") or 99
         match.surface = surface
@@ -246,7 +252,6 @@ def _upsert_tennis_event(db, country_code: str, league_code: str, league_name: s
 
 
 def fetch_apisports_basketball(db, country_code: str, league_cfg: dict, dates_iso: list[str]):
-    """Scarica l'intera stagione in 1 sola chiamata per lega (risparmia crediti API-Sports) e filtra i 7 giorni."""
     if not API_SPORTS_KEY:
         return
     headers = {"x-apisports-key": API_SPORTS_KEY}
@@ -267,7 +272,7 @@ def fetch_apisports_basketball(db, country_code: str, league_cfg: dict, dates_is
         if local_date not in valid_dates:
             continue
 
-        ext_id = f"bask_as_{g['id']}"
+        ext_id = f"bask_as_{g['id']}"[:120]
         st_short = g.get("status", {}).get("short", "NS")
         status = "FINAL" if st_short in ("FT", "AOT") else ("LIVE" if st_short.startswith("Q") else "SCHEDULED")
 
@@ -277,15 +282,15 @@ def fetch_apisports_basketball(db, country_code: str, league_cfg: dict, dates_is
             db.add(match)
 
         match.sport = "basketball"
-        match.country_code = country_code
-        match.league_code = league_cfg["code"]
-        match.league_name = league_cfg["name"]
+        match.country_code = country_code[:20]
+        match.league_code = league_cfg["code"][:50]
+        match.league_name = league_cfg["name"][:140]
         match.match_date = local_date
         match.kickoff_utc = kickoff_utc
-        match.home_team = g["teams"]["home"]["name"]
-        match.away_team = g["teams"]["away"]["name"]
-        match.home_team_id = str(g["teams"]["home"]["id"])
-        match.away_team_id = str(g["teams"]["away"]["id"])
+        match.home_team = g["teams"]["home"]["name"][:120]
+        match.away_team = g["teams"]["away"]["name"][:120]
+        match.home_team_id = str(g["teams"]["home"]["id"])[:60]
+        match.away_team_id = str(g["teams"]["away"]["id"])[:60]
         match.status = status
         if status in ("LIVE", "FINAL"):
             match.home_score = g["scores"]["home"].get("total")
@@ -308,7 +313,7 @@ def fetch_apisports_football(db, country_code: str, league_cfg: dict, dates_iso:
         fix = item["fixture"]
         teams = item["teams"]
         goals = item["goals"]
-        ext_id = f"fb_as_{fix['id']}"
+        ext_id = f"fb_as_{fix['id']}"[:120]
         kickoff_utc, local_date = _parse_datetime(fix.get("date"))
         st = fix.get("status", {}).get("short", "NS")
         status = "FINAL" if st in ("FT", "AET", "PEN") else ("LIVE" if st in ("1H", "HT", "2H") else "SCHEDULED")
@@ -319,15 +324,15 @@ def fetch_apisports_football(db, country_code: str, league_cfg: dict, dates_iso:
             db.add(match)
 
         match.sport = "football"
-        match.country_code = country_code
-        match.league_code = league_cfg["code"]
-        match.league_name = league_cfg["name"]
+        match.country_code = country_code[:20]
+        match.league_code = league_cfg["code"][:50]
+        match.league_name = league_cfg["name"][:140]
         match.match_date = local_date
         match.kickoff_utc = kickoff_utc
-        match.home_team = teams["home"]["name"]
-        match.away_team = teams["away"]["name"]
-        match.home_team_id = str(teams["home"]["id"])
-        match.away_team_id = str(teams["away"]["id"])
+        match.home_team = teams["home"]["name"][:120]
+        match.away_team = teams["away"]["name"][:120]
+        match.home_team_id = str(teams["home"]["id"])[:60]
+        match.away_team_id = str(teams["away"]["id"])[:60]
         match.status = status
         if status in ("LIVE", "FINAL"):
             match.home_score = goals.get("home")
@@ -335,9 +340,7 @@ def fetch_apisports_football(db, country_code: str, league_cfg: dict, dates_iso:
         match.updated_at = datetime.utcnow()
 
 
-# --- FETCH ON-DEMAND STATISTICHE GIOCATORI (CON CACHE 24H) ---
 def get_football_team_scorers(db, league_code: str, team_id: str) -> list[dict]:
-    """Scarica rosa e gol stagionali dei giocatori da ESPN (con cache 24h in DB)."""
     if not team_id:
         return []
 
@@ -346,7 +349,6 @@ def get_football_team_scorers(db, league_code: str, team_id: str) -> list[dict]:
         return json.loads(cached.players_json or "[]")
 
     players = []
-    # Prova prima nella lega corrente, poi fallback generico ESPN soccer
     for url in (
         f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league_code}/teams/{team_id}/roster",
         f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/teams/{team_id}/roster",
@@ -357,7 +359,7 @@ def get_football_team_scorers(db, league_code: str, team_id: str) -> list[dict]:
         for ath in data.get("athletes", []):
             name = ath.get("displayName") or ath.get("fullName")
             pos = ath.get("position", {}).get("abbreviation", "")
-            if not name or pos == "G":  # Escludi portieri
+            if not name or pos == "G":
                 continue
 
             stats_list = []
@@ -381,7 +383,6 @@ def get_football_team_scorers(db, league_code: str, team_id: str) -> list[dict]:
         if players:
             break
 
-    # Ordina per gol segnati, poi tiri in porta, poi attaccanti/centrocampisti
     pos_weight = {"F": 3, "FW": 3, "ST": 3, "CF": 3, "M": 2, "MF": 2, "D": 1, "DF": 1}
     players.sort(key=lambda p: (p["goals"], p["shots"], pos_weight.get(p["pos"], 1)), reverse=True)
     top_players = players[:8]
@@ -396,7 +397,6 @@ def get_football_team_scorers(db, league_code: str, team_id: str) -> list[dict]:
 
 
 def get_basketball_team_players(db, league_code: str, team_id: str) -> list[dict]:
-    """Scarica medie PPG (punti), RPG (rimbalzi) e BPG (stoppate) per i giocatori NBA (cache 24h)."""
     if not team_id or league_code != "nba":
         return []
 
@@ -405,11 +405,9 @@ def get_basketball_team_players(db, league_code: str, team_id: str) -> list[dict
         return json.loads(cached.players_json or "[]")
 
     players = []
-    # Endpoint ESPN che restituisce i leader/giocatori della squadra con stats stagionali
     roster_data = _safe_get(f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/roster")
     athletes = roster_data.get("athletes", []) if roster_data else []
 
-    # Prende i primi 10 giocatori a roster e legge le medie stagionali (PPG, RPG, BPG)
     for ath in athletes[:10]:
         ath_id = ath.get("id")
         name = ath.get("displayName")
@@ -426,7 +424,6 @@ def get_basketball_team_players(db, league_code: str, team_id: str) -> list[dict
         names = stats_block.get("names", [])
         splits = stats_block.get("splits", [])
         if names and splits:
-            # Cerca la riga della stagione regolare corrente
             row = splits[0].get("stats", [])
             stat_dict = dict(zip(names, row))
             try:
@@ -566,7 +563,7 @@ def grade_past_predictions(db):
             pred.profit = 0.0
 
 
-def sync_all_data():
+def sync_all_data() -> dict:
     logger.info("Avvio sincronizzazione completa 7 giorni rolling...")
     db = SessionLocal()
     try:
@@ -576,6 +573,7 @@ def sync_all_data():
 
         cutoff_str = (today_local - timedelta(days=3)).strftime("%Y-%m-%d")
         db.query(Match).filter(Match.match_date < cutoff_str).delete()
+        db.commit()
 
         for sport, s_cfg in LEAGUES_CONFIG.items():
             for c_code, c_cfg in s_cfg["countries"].items():
@@ -583,25 +581,37 @@ def sync_all_data():
                     src = l_cfg.get("source")
                     if src in ("virtual_slam", "challenger"):
                         continue
-                    elif src == "apisports_bk":
-                        fetch_apisports_basketball(db, c_code, l_cfg, dates_iso)
-                    elif src == "apisports_fb":
-                        fetch_apisports_football(db, c_code, l_cfg, dates_iso)
-                    else:
-                        if sport in ("football", "basketball") and not any(
-                            k in l_cfg["code"] for k in ("cup", "coppa", "copa", "fa", "pokal", "open", "taca", "friendly")
-                        ):
-                            fetch_espn_standings(db, sport, l_cfg["code"])
-                        fetch_espn_matches(db, sport, c_code, l_cfg, dates_espn)
-            db.commit()
+                    try:
+                        if src == "apisports_bk":
+                            fetch_apisports_basketball(db, c_code, l_cfg, dates_iso)
+                        elif src == "apisports_fb":
+                            fetch_apisports_football(db, c_code, l_cfg, dates_iso)
+                        else:
+                            if sport in ("football", "basketball") and not any(
+                                k in l_cfg["code"] for k in ("cup", "coppa", "copa", "fa", "pokal", "open", "taca", "friendly")
+                            ):
+                                fetch_espn_standings(db, sport, l_cfg["code"])
+                            fetch_espn_matches(db, sport, c_code, l_cfg, dates_espn)
+                        db.commit()
+                    except Exception as league_err:
+                        db.rollback()
+                        logger.warning("Errore lega %s (%s): %s", l_cfg["code"], sport, league_err)
 
-        detect_basketball_b2b(db)
-        fetch_real_odds(db)
-        grade_past_predictions(db)
-        db.commit()
-        logger.info("Sincronizzazione completata.")
-    except Exception as e:
-        db.rollback()
-        logger.exception("Errore durante il sync: %s", e)
+        try:
+            detect_basketball_b2b(db)
+            fetch_real_odds(db)
+            grade_past_predictions(db)
+            db.commit()
+        except Exception as post_err:
+            db.rollback()
+            logger.warning("Errore post-sync: %s", post_err)
+
+        counts = {
+            "football": db.query(Match).filter_by(sport="football").count(),
+            "basketball": db.query(Match).filter_by(sport="basketball").count(),
+            "tennis": db.query(Match).filter_by(sport="tennis").count(),
+        }
+        logger.info("Sincronizzazione completata! Match in DB: %s", counts)
+        return counts
     finally:
         db.close()
