@@ -25,6 +25,10 @@ from database import (
 
 logger = logging.getLogger(__name__)
 TSDB_KEY = "123"
+WIKI_HEADERS = {
+    "User-Agent": "BetStatsTelegramBot/6.0 (https://railway.app; bot-stats@example.com) PythonRequests/2.32",
+    "Accept": "application/json, application/sparql-results+json",
+}
 
 _SYNC_LOCK = threading.Lock()
 SYNC_STATUS = {
@@ -34,32 +38,32 @@ SYNC_STATUS = {
     "last_counts": {},
 }
 
-# Slug UFFICIALI verificati su api.thescore.com (Serie A è 'ita', NON 'serie_a'!)
+# Supporta slug multipli di fallback (es. Serie A prova sia 'serie_a' che 'ita')
 THESCORE_LEAGUES = {
     "football": {
-        "ita.1": ("it", "Serie A", "ita"),
-        "esp.1": ("es", "La Liga", "spa"),
-        "eng.1": ("en", "Premier League", "epl"),
-        "eng.2": ("en", "Championship", "ech"),
-        "eng.fa": ("en", "FA Cup", "eng_fed"),
-        "eng.league_cup": ("en", "EFL Cup", "eng_lg_cup"),
-        "fra.1": ("fr", "Ligue 1", "fran"),
-        "ger.1": ("de", "Bundesliga", "bund"),
-        "ned.1": ("nl", "Eredivisie", "ned"),
-        "por.1": ("pt", "Primeira Liga", "por"),
-        "tur.1": ("tr", "Süper Lig", "tur"),
-        "sco.1": ("sc", "Premiership", "sco"),
-        "usa.1": ("us", "MLS", "mls"),
-        "uefa.champions": ("eu", "Champions League", "chlg"),
-        "uefa.europa": ("eu", "Europa League", "uefa"),
-        "fifa.world": ("fifa", "Coppa del Mondo FIFA", "wcup"),
+        "ita.1": ("it", "Serie A", ["serie_a", "ita"]),
+        "esp.1": ("es", "La Liga", ["spa"]),
+        "eng.1": ("en", "Premier League", ["epl"]),
+        "eng.2": ("en", "Championship", ["ech", "efl_championship"]),
+        "eng.fa": ("en", "FA Cup", ["eng_fed"]),
+        "eng.league_cup": ("en", "EFL Cup", ["eng_lg_cup"]),
+        "fra.1": ("fr", "Ligue 1", ["fran"]),
+        "ger.1": ("de", "Bundesliga", ["bund"]),
+        "ned.1": ("nl", "Eredivisie", ["ned"]),
+        "por.1": ("pt", "Primeira Liga", ["por"]),
+        "tur.1": ("tr", "Süper Lig", ["tur"]),
+        "sco.1": ("sc", "Premiership", ["sco"]),
+        "usa.1": ("us", "MLS", ["mls"]),
+        "uefa.champions": ("eu", "Champions League", ["chlg"]),
+        "uefa.europa": ("eu", "Europa League", ["uefa"]),
+        "fifa.world": ("fifa", "Coppa del Mondo FIFA", ["wcup"]),
     },
     "basketball": {
-        "nba": ("us", "NBA", "nba"),
+        "nba": ("us", "NBA", ["nba"]),
     },
     "tennis": {
-        "atp": ("atp", "ATP Tour", "atp"),
-        "wta": ("wta", "WTA Tour", "wta"),
+        "atp": ("atp", "ATP Tour", ["atp"]),
+        "wta": ("wta", "WTA Tour", ["wta"]),
     },
 }
 
@@ -190,6 +194,7 @@ TEAM_ALIASES = {
     "ea7 emporio armani milano": "olimpia milano",
     "armani milano": "olimpia milano",
     "olimpia milan": "olimpia milano",
+    "pallacanestro olimpia milano": "olimpia milano",
     "virtus segafredo bologna": "virtus bologna",
 }
 
@@ -251,7 +256,7 @@ def _safe_get(url: str, params=None, headers=None, timeout=12, log_err=False, us
 
 def _safe_get_text(url: str, params=None, headers=None, timeout=15, use_std=True) -> str | None:
     client = std_requests if use_std else HTTP
-    req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
     if headers:
         req_headers.update(headers)
     try:
@@ -290,6 +295,8 @@ def _opt_int(val) -> int | None:
     if val is None:
         return None
     s = str(val).strip()
+    if not s:
+        return None
     if s.lstrip("-").isdigit():
         return int(s)
     try:
@@ -319,7 +326,7 @@ def _classify_tennis_tournament(title: str, category_name: str = "") -> tuple[st
     else:
         surface = "Hard"
 
-    if "challenger" in full or "125" in full or "itf" in full:
+    if any(k in full for k in ("challenger", "125", "itf", "m15", "m25", "w15", "w25", "w35", "w50", "w75", "w100", "futures")):
         return "chal", "challenger", False, surface
     if "wta" in full or "women" in full or "billie jean" in full:
         return "wta", "wta", is_slam, surface
@@ -327,34 +334,40 @@ def _classify_tennis_tournament(title: str, category_name: str = "") -> tuple[st
 
 
 # =====================================================================
-# MOTORE 1: TENNIS 7 GIORNI (TennisExplorer Live HTML + theScore ATP/WTA + OddsAPI)
+# MOTORE 1: TENNIS 7 GIORNI (TennisExplorer con curl_cffi Chrome + theScore + OddsAPI)
 # =====================================================================
-def fetch_tennisexplorer_7d(db, dates_iso: list[str]):
-    """
-    Scarica le partite reali di Tennis giorno per giorno da TennisExplorer (ATP, WTA, Next Gen, Challenger),
-    che non blocca gli IP cloud e copre anche tutti i tornei di dicembre/gennaio!
-    """
+def fetch_tennisexplorer_7d(db, dates_iso: list[str]) -> int:
     added = 0
     for d_iso in dates_iso:
         y, m, d = d_iso.split("-")
+        m_int, d_int = str(int(m)), str(int(d))  # TennisExplorer vuole month=12&day=20 senza zeri iniziali
         for tour_type, def_cat in (("atp-single", "ATP"), ("wta-single", "WTA")):
             html_txt = _safe_get_text(
                 "https://www.tennisexplorer.com/matches/",
-                params={"type": tour_type, "year": y, "month": m, "day": d},
-                use_std=True,
+                params={"type": tour_type, "year": y, "month": m_int, "day": d_int},
+                use_std=False,  # Usa curl_cffi Chrome per bypassare Cloudflare!
             )
+            if not html_txt:
+                html_txt = _safe_get_text(
+                    "https://www.tennisexplorer.com/matches/",
+                    params={"type": tour_type, "year": y, "month": m_int, "day": d_int},
+                    use_std=True,
+                )
             if not html_txt:
                 continue
 
+            # Isola solo la prima tabella principale dei match del giorno (evita box laterali H2H/risultati recenti)
+            main_tbl = re.search(r'<table class="result"[^>]*>(.*?)</table>', html_txt, flags=re.DOTALL | re.IGNORECASE)
+            table_html = main_tbl.group(1) if main_tbl else html_txt
+
             current_tourn = f"{def_cat} Tour"
-            # Analizza riga per riga le tabelle match di TennisExplorer
-            rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html_txt, flags=re.DOTALL | re.IGNORECASE)
+            rows = re.findall(r"<tr[^>]*>(.*?)</tr>", table_html, flags=re.DOTALL | re.IGNORECASE)
             pending_p1 = None
             pending_time = "12:00"
             pending_s1 = None
 
             for r_html in rows:
-                if 'class="head flags"' in r_html or 'class="head"' in r_html:
+                if 'class="head' in r_html:
                     t_clean = re.sub(r"<[^>]+>", " ", r_html)
                     t_clean = re.sub(r"\s+", " ", t_clean).strip()
                     if len(t_clean) > 3:
@@ -362,12 +375,15 @@ def fetch_tennisexplorer_7d(db, dates_iso: list[str]):
                     pending_p1 = None
                     continue
 
-                # Cerca nome giocatore dentro <td class="t-name"><a href="/player/...">Nome</a>
-                p_match = re.search(r'href="/player/[^"]+"[^>]*>([^<]+)</a>', r_html)
+                # Cerca la cella t-name del giocatore
+                td_name = re.search(r'<td class="t-name"[^>]*>(.*?)</td>', r_html, flags=re.DOTALL | re.IGNORECASE)
+                if not td_name:
+                    continue
+                p_match = re.search(r'href="/player/[^"]+"[^>]*>([^<]+)</a>', td_name.group(1))
                 if not p_match:
                     continue
                 p_name = p_match.group(1).strip()
-                if "/" in p_name or len(p_name) < 3:  # Salta doppi
+                if "/" in p_name or len(p_name) < 3 or "/" in td_name.group(1).replace("</a>", ""):
                     pending_p1 = None
                     continue
 
@@ -426,6 +442,7 @@ def fetch_tennisexplorer_7d(db, dates_iso: list[str]):
             db.commit()
     if added:
         logger.info("TennisExplorer: caricate %d partite reali di tennis.", added)
+    return added
 
 
 def fetch_dynamic_tennis_7d(db, dates_iso: list[str]):
@@ -474,24 +491,53 @@ def fetch_dynamic_tennis_7d(db, dates_iso: list[str]):
 
 
 # =====================================================================
-# MOTORE 2: THESCORE PUBLIC API (CON SLUG 'ita' CORRETTO + FIX PPG NBA!)
+# MOTORE 2: THESCORE PUBLIC API (SENZA BUG dict+list + ISOLAMENTO PER LEGA!)
 # =====================================================================
-def _get_thescore_teams_map(ts_slug: str) -> dict[str, dict]:
-    teams = _safe_get(f"https://api.thescore.com/{ts_slug}/teams", use_std=True)
-    t_map = {}
-    if isinstance(teams, list):
-        for t in teams:
-            uri = t.get("api_uri") or f"/{ts_slug}/teams/{t.get('id')}"
-            full = (t.get("full_name") or t.get("name") or "").strip()
-            abbr = (t.get("abbreviation") or "").strip()
-            tid = str(t.get("id") or "")
-            info = {"id": tid, "full_name": full, "abbr": abbr}
-            t_map[uri] = info
-            if tid:
-                t_map[tid] = info
-            if abbr:
-                t_map[abbr.upper()] = info
-    return t_map
+def _resolve_working_thescore_slug(slug_candidates: list[str]) -> tuple[str | None, dict[str, dict]]:
+    """Trova lo slug attivo su theScore (es. 'serie_a' vs 'ita') e restituisce (slug, teams_map)."""
+    for slug in slug_candidates:
+        teams = _safe_get(f"https://api.thescore.com/{slug}/teams", use_std=True)
+        if isinstance(teams, list) and len(teams) > 0:
+            t_map = {}
+            for t in teams:
+                uri = t.get("api_uri") or f"/{slug}/teams/{t.get('id')}"
+                full = (t.get("full_name") or t.get("name") or "").strip()
+                abbr = (t.get("abbreviation") or "").strip()
+                tid = str(t.get("id") or "")
+                info = {"id": tid, "full_name": full, "abbr": abbr}
+                t_map[uri] = info
+                if tid:
+                    t_map[tid] = info
+                if abbr:
+                    t_map[abbr.upper()] = info
+            return slug, t_map
+        # Per il tennis /teams non esiste, verifica /schedule
+        sched = _safe_get(f"https://api.thescore.com/{slug}/schedule", use_std=True)
+        if isinstance(sched, dict) and sched:
+            return slug, {}
+    return None, {}
+
+
+def _extract_schedule_event_ids(sched: dict) -> list:
+    """Gestisce current_group sia quando è un dict sia quando è una list (fix del crash dict + list!)."""
+    event_ids = []
+    if not isinstance(sched, dict):
+        return event_ids
+    cg = sched.get("current_group")
+    if isinstance(cg, dict):
+        event_ids.extend(cg.get("event_ids") or [])
+    elif isinstance(cg, list):
+        for g in cg:
+            if isinstance(g, dict):
+                event_ids.extend(g.get("event_ids") or [])
+    for key in ("Current", "current_season", "groups"):
+        val = sched.get(key)
+        if isinstance(val, list):
+            for g in val[:4]:
+                if isinstance(g, dict):
+                    event_ids.extend(g.get("event_ids") or [])
+    # Rimuove duplicati preservando ordine
+    return list(dict.fromkeys(event_ids))
 
 
 def fetch_thescore_all(db, dates_iso: list[str]):
@@ -499,34 +545,36 @@ def fetch_thescore_all(db, dates_iso: list[str]):
     d_min, d_max = dates_iso[0], dates_iso[-1]
 
     for sport, l_map in THESCORE_LEAGUES.items():
-        for l_code, (c_code, l_name, ts_slug) in l_map.items():
-            teams_map = _get_thescore_teams_map(ts_slug) if sport in ("football", "basketball") else {}
+        for l_code, (c_code, l_name, slug_list) in l_map.items():
+            try:
+                ts_slug, teams_map = _resolve_working_thescore_slug(slug_list)
+                if not ts_slug:
+                    continue
 
-            url_ev = f"https://api.thescore.com/{ts_slug}/events"
-            events = _safe_get(
-                url_ev,
-                params={"game_date.in": f"{d_min}T00:00:00.000Z..{d_max}T23:59:59.000Z"},
-                use_std=True,
-            )
-            if not events or not isinstance(events, list):
-                sched = _safe_get(f"https://api.thescore.com/{ts_slug}/schedule", use_std=True)
-                event_ids = []
-                if isinstance(sched, dict):
-                    for grp in (sched.get("current_group") or []) + (sched.get("Current") or []):
-                        if isinstance(grp, dict):
-                            event_ids.extend(grp.get("event_ids", []))
-                if event_ids:
-                    chunk = ",".join(str(x) for x in event_ids[:60])
-                    events = _safe_get(url_ev, params={"id.in": chunk}, use_std=True) or []
+                url_ev = f"https://api.thescore.com/{ts_slug}/events"
+                events = _safe_get(
+                    url_ev,
+                    params={"game_date.in": f"{d_min}T00:00:00.000Z..{d_max}T23:59:59.000Z"},
+                    use_std=True,
+                )
+                if not events or not isinstance(events, list):
+                    sched = _safe_get(f"https://api.thescore.com/{ts_slug}/schedule", use_std=True)
+                    event_ids = _extract_schedule_event_ids(sched)
+                    if event_ids:
+                        chunk = ",".join(str(x) for x in event_ids[:60])
+                        events = _safe_get(url_ev, params={"id.in": chunk}, use_std=True) or []
 
-            if isinstance(events, list):
-                for ev in events:
-                    _upsert_thescore_event(db, sport, c_code, l_code, l_name, ts_slug, ev, valid_dates)
-            db.commit()
-
-            if sport == "football":
-                _fetch_thescore_soccer_scorers(db, l_code, ts_slug, teams_map)
+                if isinstance(events, list):
+                    for ev in events:
+                        _upsert_thescore_event(db, sport, c_code, l_code, l_name, ts_slug, ev, valid_dates)
                 db.commit()
+
+                if sport == "football":
+                    _fetch_thescore_soccer_scorers(db, l_code, ts_slug, teams_map)
+                    db.commit()
+            except Exception as league_err:
+                db.rollback()
+                logger.warning("Errore theScore lega %s: %s", l_code, league_err)
 
 
 def _upsert_thescore_event(db, sport: str, c_code: str, l_code: str, l_name: str, ts_slug: str, ev: dict, valid_dates: set[str]):
@@ -616,7 +664,6 @@ def _upsert_thescore_event(db, sport: str, c_code: str, l_code: str, l_name: str
 
 def _resolve_thescore_team_name(item: dict, pl: dict, teams_map: dict[str, dict]) -> str:
     tm = item.get("team") or pl.get("team") or {}
-    # Prende SOLO l'ultima/corrente squadra (non tutte quelle storiche in carriera!)
     p_teams = pl.get("teams") or []
     curr_team_uri = p_teams[-1].get("api_uri") if (isinstance(p_teams, list) and p_teams and isinstance(p_teams[-1], dict)) else None
 
@@ -628,6 +675,10 @@ def _resolve_thescore_team_name(item: dict, pl: dict, teams_map: dict[str, dict]
     ):
         if uri_cand and uri_cand in teams_map:
             return teams_map[uri_cand]["full_name"]
+        if uri_cand:
+            tid_only = str(uri_cand).rstrip("/").split("/")[-1]
+            if tid_only in teams_map:
+                return teams_map[tid_only]["full_name"]
 
     if isinstance(tm, dict):
         fn = (tm.get("full_name") or "").strip()
@@ -644,11 +695,35 @@ def _resolve_thescore_team_name(item: dict, pl: dict, teams_map: dict[str, dict]
 
 
 def _fetch_thescore_soccer_scorers(db, league_code: str, ts_slug: str, teams_map: dict[str, dict]):
-    # 1. Prova player_records (contiene l'oggetto stats completo con goals, assists, games_played per TUTTI i marcatori!)
-    pr_data = _safe_get(f"https://api.thescore.com/{ts_slug}/player_records", use_std=True)
-    items = pr_data if isinstance(pr_data, list) else ((pr_data or {}).get("player_records") or [])
     saved = 0
-    for it in items:
+    # 1. Endpoint /leaders?stat_category=goals
+    for params in ({"stat_category": "goals", "limit": 60}, None):
+        ldata = _safe_get(f"https://api.thescore.com/{ts_slug}/leaders", params=params, use_std=True)
+        l_items = ldata if isinstance(ldata, list) else ((ldata or {}).get("leaders") or [])
+        for it in l_items:
+            cat = (it.get("stat_category") or it.get("category") or "goals").lower()
+            if params is None and ("goal" not in cat or "against" in cat or "save" in cat or "assist" in cat):
+                continue
+            pl = it.get("player") or it
+            p_name = (pl.get("full_name") or pl.get("player_name") or pl.get("name") or "").strip()[:120]
+            t_name = _resolve_thescore_team_name(it, pl, teams_map)[:120]
+            goals = _opt_int(it.get("value") or it.get("stat") or it.get("goals")) or 0
+            if not p_name or not t_name or len(t_name) <= 3 or goals <= 0 or goals > 65:
+                continue
+            ex = db.query(ExternalScorer).filter_by(league_code=league_code, team_name=t_name, player_name=p_name).first()
+            if not ex:
+                ex = ExternalScorer(league_code=league_code, team_name=t_name, player_name=p_name)
+                db.add(ex)
+            ex.goals = goals
+            ex.updated_at = datetime.utcnow()
+            saved += 1
+        if saved > 0:
+            return
+
+    # 2. Fallback /player_records
+    pr_data = _safe_get(f"https://api.thescore.com/{ts_slug}/player_records", use_std=True)
+    pr_items = pr_data if isinstance(pr_data, list) else ((pr_data or {}).get("player_records") or [])
+    for it in pr_items:
         st = it.get("stats") or it
         goals = _opt_int(st.get("goals") or it.get("goals")) or 0
         if goals <= 0:
@@ -663,37 +738,11 @@ def _fetch_thescore_soccer_scorers(db, league_code: str, ts_slug: str, teams_map
             ex = ExternalScorer(league_code=league_code, team_name=t_name, player_name=p_name)
             db.add(ex)
         ex.goals = goals
-        ex.assists = _opt_int(st.get("assists") or it.get("assists")) or 0
-        ex.played_matches = _opt_int(st.get("games_played") or st.get("appearances")) or 0
-        ex.updated_at = datetime.utcnow()
-        saved += 1
-
-    if saved > 0:
-        return
-
-    # 2. Fallback /leaders filtrando ESATTAMENTE la categoria 'goals'
-    ldata = _safe_get(f"https://api.thescore.com/{ts_slug}/leaders", use_std=True)
-    l_items = ldata if isinstance(ldata, list) else ((ldata or {}).get("leaders") or [])
-    for it in l_items:
-        cat = (it.get("stat_category") or it.get("category") or "goals").lower()
-        if "goal" not in cat or "against" in cat or "save" in cat:
-            continue
-        pl = it.get("player") or it
-        p_name = (pl.get("full_name") or pl.get("player_name") or pl.get("name") or "").strip()[:120]
-        t_name = _resolve_thescore_team_name(it, pl, teams_map)[:120]
-        goals = _opt_int(it.get("value") or it.get("stat")) or 0
-        if not p_name or not t_name or len(t_name) <= 3 or goals <= 0 or goals > 60:
-            continue
-        ex = db.query(ExternalScorer).filter_by(league_code=league_code, team_name=t_name, player_name=p_name).first()
-        if not ex:
-            ex = ExternalScorer(league_code=league_code, team_name=t_name, player_name=p_name)
-            db.add(ex)
-        ex.goals = goals
         ex.updated_at = datetime.utcnow()
 
 
 # =====================================================================
-# MOTORE 3: FOOTBALL-DATA.CO.UK CSV (CON 1° TEMPO, CORNER E CARTELLINI!)
+# MOTORE 3: FOOTBALL-DATA.CO.UK CSV & FOOTBALL-DATA.ORG
 # =====================================================================
 def fetch_football_data_uk_history(db):
     existing_map = {
@@ -980,25 +1029,28 @@ def fetch_odds_api_events_complete(db, valid_dates: set[str]):
 
 
 # =====================================================================
-# ROSE & STATISTICHE GIOCATORI (theScore player_records FIXED + Wikidata + TSDB)
+# ROSE & STATISTICHE GIOCATORI (theScore + Wikidata Conforme + TSDB)
 # =====================================================================
 def _find_thescore_team_roster(sport: str, league_code: str, team_name: str, team_id: str = "") -> list[dict]:
-    ts_slug = None
+    slug_candidates = []
     ts_tid = None
 
     if team_id and team_id.startswith("ts:"):
         parts = team_id.split(":")
         if len(parts) == 3:
-            ts_slug, ts_tid = parts[1], parts[2]
-            # Corregge vecchi ID salvati col vecchio slug errato 'serie_a'
-            if ts_slug == "serie_a":
-                ts_slug = "ita"
+            slug_candidates.append(parts[1])
+            ts_tid = parts[2]
 
-    if not ts_slug:
-        l_entry = THESCORE_LEAGUES.get(sport, {}).get(league_code)
-        if l_entry:
-            ts_slug = l_entry[2]
+    l_entry = THESCORE_LEAGUES.get(sport, {}).get(league_code)
+    if l_entry:
+        for s in l_entry[2]:
+            if s not in slug_candidates:
+                slug_candidates.append(s)
 
+    if not slug_candidates:
+        return []
+
+    ts_slug, _ = _resolve_working_thescore_slug(slug_candidates)
     if not ts_slug:
         return []
 
@@ -1017,108 +1069,120 @@ def _find_thescore_team_roster(sport: str, league_code: str, team_name: str, tea
     team_uri = f"/{ts_slug}/teams/{ts_tid}"
     players_by_name = {}
 
-    # 1. Usa /player_records filtrando ESCLUSIVAMENTE la squadra CORRENTE (evita ex giocatori e totali sballati!)
-    pr_data = _safe_get(f"https://api.thescore.com/{ts_slug}/player_records", use_std=True)
-    pr_list = pr_data if isinstance(pr_data, list) else ((pr_data or {}).get("player_records") or [])
-    for it in pr_list:
-        pl = it.get("player") or {}
-        t_uri = (
-            (it.get("team") or {}).get("api_uri")
-            or it.get("team_api_uri")
-            or pl.get("current_team_api_uri")
-            or ((pl.get("teams") or [{}])[-1].get("api_uri") if isinstance(pl.get("teams"), list) and pl.get("teams") else "")
-        )
-        if t_uri != team_uri:
-            continue
-
-        pname = (pl.get("full_name") or it.get("player_name") or pl.get("name") or "").strip()
-        pos = (pl.get("position_abbreviation") or pl.get("position") or it.get("position") or "").strip()
-        if not pname:
-            continue
-        if sport == "football" and pos.upper() in ("G", "GK", "GOALKEEPER"):
-            continue
-
-        st = it.get("stats") or it
-        gp = max(1, _opt_int(st.get("games_played") or st.get("appearances") or 1) or 1)
-
-        if sport == "basketball":
-            # Legge la media PPG/RPG/BPG reale; se c'è solo il totale punti, divide per games_played!
-            ppg = float(st.get("points_per_game") or st.get("points_average") or st.get("ppg") or 0.0)
-            if ppg == 0 and st.get("points"):
-                ppg = round(float(st["points"]) / gp, 1)
-            if ppg > 48.0 and gp > 1:  # Protezione assoluta: se era un totale non diviso, divide per gp
-                ppg = round(ppg / gp, 1)
-
-            rpg = float(st.get("rebounds_per_game") or st.get("rebounds_average") or st.get("rpg") or 0.0)
-            if rpg == 0 and (st.get("rebounds") or st.get("total_rebounds")):
-                rpg = round(float(st.get("rebounds") or st.get("total_rebounds")) / gp, 1)
-            if rpg > 22.0 and gp > 1:
-                rpg = round(rpg / gp, 1)
-
-            bpg = float(st.get("blocks_per_game") or st.get("blocks_average") or st.get("bpg") or 0.0)
-            if bpg == 0 and st.get("blocks"):
-                bpg = round(float(st["blocks"]) / gp, 2)
-            if bpg > 6.0 and gp > 1:
-                bpg = round(bpg / gp, 2)
-
-            goals = 0
-        else:
-            goals = _opt_int(st.get("goals") or 0) or 0
-            ppg = rpg = bpg = 0.0
-
-        players_by_name[pname.lower()] = {
-            "name": pname,
-            "pos": pos or ("F" if sport == "football" else "G/F"),
-            "goals": goals,
-            "ppg": round(ppg, 1),
-            "rpg": round(rpg, 1),
-            "bpg": round(bpg, 2),
-        }
-
-    # 2. Integra eventuali altri giocatori dal roster attuale della squadra
-    if len(players_by_name) < 6:
-        r_data = _safe_get(f"https://api.thescore.com/{ts_slug}/teams/{ts_tid}/rosters", use_std=True)
-        r_list = r_data if isinstance(r_data, list) else ((r_data or {}).get("rosters") or (r_data or {}).get("players") or [])
+    # 1. Endpoint diretto della squadra su theScore (/teams/{id}/players oppure /teams/{id}/rosters)
+    for ep_url in (
+        f"https://api.thescore.com/{ts_slug}/teams/{ts_tid}/players",
+        f"https://api.thescore.com/{ts_slug}/teams/{ts_tid}/rosters",
+    ):
+        r_data = _safe_get(ep_url, use_std=True)
+        r_list = r_data if isinstance(r_data, list) else ((r_data or {}).get("players") or (r_data or {}).get("rosters") or [])
         for item in r_list:
             p = item.get("player") if isinstance(item, dict) and item.get("player") else item
             if not isinstance(p, dict):
                 continue
-            pname = (p.get("full_name") or p.get("name") or "").strip()
+            # Esclude giocatori non più a roster se il campo active/status è falso
+            if p.get("status") in ("inactive", "retired"):
+                continue
+            pname = (p.get("full_name") or p.get("player_name") or p.get("name") or "").strip()
             pos = (p.get("position_abbreviation") or p.get("position") or "").strip()
             if not pname or (sport == "football" and pos.upper() in ("G", "GK", "GOALKEEPER")):
                 continue
+
+            st = p.get("season_stats") or p.get("stats") or {}
+            gp = max(1, _opt_int(st.get("games_played") or st.get("appearances") or 1) or 1) if isinstance(st, dict) else 1
+            ppg = float(st.get("points_per_game") or st.get("points_average") or st.get("ppg") or 0.0) if isinstance(st, dict) else 0.0
+            if ppg > 48.0 and gp > 1:
+                ppg = round(ppg / gp, 1)
+            rpg = float(st.get("rebounds_per_game") or st.get("rebounds_average") or st.get("rpg") or 0.0) if isinstance(st, dict) else 0.0
+            if rpg > 22.0 and gp > 1:
+                rpg = round(rpg / gp, 1)
+            bpg = float(st.get("blocks_per_game") or st.get("blocks_average") or st.get("bpg") or 0.0) if isinstance(st, dict) else 0.0
+            if bpg > 6.0 and gp > 1:
+                bpg = round(bpg / gp, 2)
+            goals = (_opt_int(st.get("goals")) or 0) if isinstance(st, dict) else 0
+
+            players_by_name[pname.lower()] = {
+                "name": pname,
+                "pos": pos or ("F" if sport == "football" else "G/F"),
+                "goals": goals,
+                "ppg": round(ppg, 1),
+                "rpg": round(rpg, 1),
+                "bpg": round(bpg, 2),
+            }
+        if len(players_by_name) >= 5:
+            break
+
+    # 2. Per NBA: arricchisce le medie PPG/RPG/BPG dai /player_records o /leaders SOLO per i giocatori attualmente a roster!
+    if sport == "basketball" and ts_slug == "nba":
+        pr_data = _safe_get("https://api.thescore.com/nba/player_records", use_std=True)
+        pr_list = pr_data if isinstance(pr_data, list) else ((pr_data or {}).get("player_records") or [])
+        for it in pr_list:
+            pl = it.get("player") or {}
+            pname = (pl.get("full_name") or it.get("player_name") or pl.get("name") or "").strip()
+            if not pname:
+                continue
             k = pname.lower()
+            # Accetta se è già nel roster attuale della squadra oppure se la sua ULTIMA squadra coincide con team_uri
+            p_teams = pl.get("teams") or []
+            last_uri = p_teams[-1].get("api_uri") if (isinstance(p_teams, list) and p_teams and isinstance(p_teams[-1], dict)) else ""
+            it_uri = (it.get("team") or {}).get("api_uri") or it.get("team_api_uri") or ""
+            if k not in players_by_name and it_uri != team_uri and last_uri != team_uri:
+                continue
+
+            st = it.get("stats") or it
+            gp = max(1, _opt_int(st.get("games_played") or 1) or 1)
+            ppg = float(st.get("points_per_game") or st.get("points_average") or 0.0)
+            if ppg == 0 and st.get("points"):
+                ppg = float(st["points"]) / gp
+            if ppg > 48.0 and gp > 1:
+                ppg = ppg / gp
+
+            rpg = float(st.get("rebounds_per_game") or st.get("rebounds_average") or 0.0)
+            if rpg == 0 and (st.get("rebounds") or st.get("total_rebounds")):
+                rpg = float(st.get("rebounds") or st.get("total_rebounds")) / gp
+            if rpg > 22.0 and gp > 1:
+                rpg = rpg / gp
+
+            bpg = float(st.get("blocks_per_game") or st.get("blocks_average") or 0.0)
+            if bpg == 0 and st.get("blocks"):
+                bpg = float(st["blocks"]) / gp
+            if bpg > 6.0 and gp > 1:
+                bpg = bpg / gp
+
             if k not in players_by_name:
                 players_by_name[k] = {
                     "name": pname,
-                    "pos": pos or ("F" if sport == "football" else "G/F"),
+                    "pos": (pl.get("position_abbreviation") or pl.get("position") or "G/F").strip(),
                     "goals": 0, "ppg": 0.0, "rpg": 0.0, "bpg": 0.0,
                 }
+            if 0 < ppg <= 45.0:
+                players_by_name[k]["ppg"] = round(ppg, 1)
+            if 0 < rpg <= 20.0:
+                players_by_name[k]["rpg"] = round(rpg, 1)
+            if 0 <= bpg <= 5.0:
+                players_by_name[k]["bpg"] = round(bpg, 2)
 
     return list(players_by_name.values())
 
 
 def _fetch_wikidata_club_roster(sport: str, team_name: str) -> list[dict]:
-    """
-    Fallback Universale Open-Data (Wikidata API + SPARQL, 100% pubblico, zero blocchi su Railway!):
-    Trova l'entità del club (Serie B, leghe minori, LBA Basket Italia, Eurolega) ed estrae i giocatori attuali (P54 senza data fine P582).
-    """
+    """Usa l'header User-Agent ufficiale richiesto da Wikimedia (evita il 403 che lasciava LBA Milano a 0!)."""
     clean_q = normalize_team_key(team_name)
-    search_data = _safe_get(
-        "https://www.wikidata.org/w/api.php",
-        params={"action": "wbsearchentities", "search": team_name, "language": "it", "format": "json", "limit": 5},
-        use_std=True,
-    )
-    hits = (search_data or {}).get("search") or []
-    if not hits and clean_q != team_name.lower():
+    hits = []
+    for q, lang in ((team_name, "it"), (clean_q, "it"), (clean_q, "en")):
+        if not q or len(q) < 3:
+            continue
         search_data = _safe_get(
             "https://www.wikidata.org/w/api.php",
-            params={"action": "wbsearchentities", "search": clean_q, "language": "en", "format": "json", "limit": 5},
+            params={"action": "wbsearchentities", "search": q, "language": lang, "format": "json", "limit": 6},
+            headers=WIKI_HEADERS,
             use_std=True,
         )
         hits = (search_data or {}).get("search") or []
+        if hits:
+            break
 
-    sport_words = ("calcio", "football", "soccer", "club") if sport == "football" else ("pallacanestro", "basket", "basketball")
+    sport_words = ("calcio", "football", "soccer") if sport == "football" else ("pallacanestro", "basket", "basketball")
     qid = None
     for h in hits:
         desc = (h.get("description") or "").lower()
@@ -1144,7 +1208,7 @@ def _fetch_wikidata_club_roster(sport: str, team_name: str) -> list[dict]:
     res = _safe_get(
         "https://query.wikidata.org/sparql",
         params={"query": sparql, "format": "json"},
-        headers={"Accept": "application/sparql-results+json"},
+        headers=WIKI_HEADERS,
         use_std=True,
     )
     bindings = ((res or {}).get("results") or {}).get("bindings") or []
@@ -1163,7 +1227,7 @@ def _fetch_wikidata_club_roster(sport: str, team_name: str) -> list[dict]:
 
 
 def _fetch_squad_multi_source(db, sport: str, league_code: str, team_name: str, team_id: str = "") -> list[dict]:
-    cache_key = f"v4_{normalize_team_key(team_name)}"[:120]
+    cache_key = f"v5_{normalize_team_key(team_name)}"[:120]
     cached = db.query(PlayerCache).filter_by(sport=sport, league_code=league_code, team_id=cache_key).first()
     if cached and (datetime.utcnow() - cached.updated_at) < timedelta(hours=24):
         data_cached = json.loads(cached.players_json or "[]")
@@ -1172,7 +1236,7 @@ def _fetch_squad_multi_source(db, sport: str, league_code: str, team_name: str, 
 
     out = []
 
-    # 1. theScore Public API (con slug 'ita' per Serie A e medie reali PPG/RPG/BPG per NBA!)
+    # 1. theScore Public API
     try:
         ts_roster = _find_thescore_team_roster(sport, league_code, team_name, team_id)
         if ts_roster:
@@ -1180,7 +1244,17 @@ def _fetch_squad_multi_source(db, sport: str, league_code: str, team_name: str, 
     except Exception as e:
         logger.debug("theScore roster skip %s: %s", team_name, e)
 
-    # 2. TheSportsDB chiave "123"
+    # 2. Wikidata Open SPARQL (con User-Agent conforme Wikimedia!)
+    if len(out) < 4:
+        try:
+            wd_roster = _fetch_wikidata_club_roster(sport, team_name)
+            for wp in wd_roster:
+                if not any(x["name"].lower() == wp["name"].lower() for x in out):
+                    out.append(wp)
+        except Exception as e:
+            logger.debug("Wikidata roster skip %s: %s", team_name, e)
+
+    # 3. TheSportsDB chiave "123"
     if len(out) < 4:
         resolved_tid = team_id if (team_id and team_id.isdigit()) else None
         if not resolved_tid:
@@ -1205,16 +1279,6 @@ def _fetch_squad_multi_source(db, sport: str, league_code: str, team_name: str, 
                     continue
                 if not any(x["name"].lower() == name.lower() for x in out):
                     out.append({"name": name, "pos": pos or "Player", "goals": 0, "ppg": 0.0, "rpg": 0.0, "bpg": 0.0})
-
-    # 3. Wikidata Open SPARQL (copre Serie B, leghe minori, LBA Basket Italia, Eurolega senza mai dare 403!)
-    if len(out) < 4:
-        try:
-            wd_roster = _fetch_wikidata_club_roster(sport, team_name)
-            for wp in wd_roster:
-                if not any(x["name"].lower() == wp["name"].lower() for x in out):
-                    out.append(wp)
-        except Exception as e:
-            logger.debug("Wikidata roster skip %s: %s", team_name, e)
 
     if out:
         if not cached:
@@ -1332,7 +1396,7 @@ def get_basketball_team_players(db, league_code: str, team_name: str, team_id: s
 
 
 # =====================================================================
-# ARCHIVIO INTERNO (CON MEDIE 1° TEMPO, CORNER E CARTELLINI!), QUOTE & ROI
+# ARCHIVIO INTERNO, QUOTE & ROI
 # =====================================================================
 def _archive_finished_match(db, external_id: str, sport: str, league_code: str, league_name: str, match_date: str, home: str, away: str, hs: int, as_: int) -> bool:
     existing = db.query(MatchHistory).filter_by(external_id=external_id).first()
@@ -1601,17 +1665,6 @@ def grade_past_predictions(db):
             won = (hs > as_) or (total >= 3)
         elif code == "MIX_2_OR_O25":
             won = (as_ > hs) or (total >= 3)
-        elif code == "MIX_1X_OR_BTTS":
-            won = (hs >= as_) or (hs > 0 and as_ > 0)
-        elif code == "MIX_X2_OR_BTTS":
-            won = (as_ >= hs) or (hs > 0 and as_ > 0)
-        elif code == "EVEN_GOALS":
-            won = (total % 2) == 0
-        elif code == "ODD_GOALS":
-            won = (total % 2) == 1
-        elif code.startswith("CS_"):
-            parts_cs = code.split("_")
-            won = (hs == int(parts_cs[1]) and as_ == int(parts_cs[2]))
         elif code.startswith("BASK_OVER_"):
             won = total > float(code.split("_")[-1])
         elif code == "TENNIS_2_0_HOME":
@@ -1623,13 +1676,14 @@ def grade_past_predictions(db):
             pred.outcome, pred.profit = "WON", round(pred.odds - 1.0, 2)
         elif won is False:
             pred.outcome, pred.profit = "LOST", -1.0
-        elif won is None and m.sport == "football" and any(code.startswith(p) for p in ("HT_", "CORN_", "CARD_", "RED_", "BOTH_H", "GG_1T2T", "DNB_")):
+        elif won is None and m.sport == "football":
             pred.outcome, pred.profit = "VOID", 0.0
 
 
 def run_diagnostics() -> str:
     today = datetime.now(TZ).date()
     today_iso = today.strftime("%Y-%m-%d")
+    ita_slug, _ = _resolve_working_thescore_slug(["serie_a", "ita"])
 
     db = SessionLocal()
     try:
@@ -1639,7 +1693,6 @@ def run_diagnostics() -> str:
         h_cnt = db.query(MatchHistory).count()
         hc_cnt = db.query(MatchHistory).filter(MatchHistory.home_corners.isnot(None)).count()
         it_cnt = db.query(InternalTeamStat).count()
-        ip_cnt = db.query(InternalPlayerStat).count()
         es_ita = db.query(ExternalScorer).filter_by(league_code="ita.1").count()
         es_cnt = db.query(ExternalScorer).count()
 
@@ -1655,8 +1708,9 @@ def run_diagnostics() -> str:
     sync_lbl = "⏳ IN CORSO" if SYNC_STATUS["running"] else f"✅ Pronto (ultimo: {SYNC_STATUS['last_finished'] or 'mai'})"
 
     return (
-        f"🛠 <b>DIAGNOSTICA LIVE BOT v5</b>\n"
+        f"🛠 <b>DIAGNOSTICA LIVE BOT v6</b>\n"
         f"• Stato Sync: <b>{sync_lbl}</b> | Data: <code>{today_iso}</code>\n"
+        f"• Slug Serie A attivo: <code>{ita_slug or 'nessuno'}</code>\n"
         f"• Calendario DB 7gg: ⚽ <code>{fb_cnt}</code> | 🏀 <code>{bk_cnt}</code> | 🎾 <code>{tn_cnt}</code>\n"
         f"• Marcatori DB: Tot <code>{es_cnt}</code> (Serie A: <code>{es_ita}</code>)\n"
         f"• Test Atalanta: <code>{len(ata_test)}</code> ({ata_sample})\n"
@@ -1672,7 +1726,7 @@ def sync_all_data() -> dict:
 
     SYNC_STATUS["running"] = True
     SYNC_STATUS["started_at"] = datetime.now(TZ).strftime("%H:%M:%S")
-    logger.info("Avvio sincronizzazione completa v5 (theScore 'ita' + Corner/Cards/1T + TennisExplorer + Wikidata)...")
+    logger.info("Avvio sincronizzazione completa v6 (Fix dict+list + Wikidata User-Agent + TennisExplorer Chrome)...")
     db = SessionLocal()
     try:
         today_local = datetime.now(TZ).date()
@@ -1681,8 +1735,7 @@ def sync_all_data() -> dict:
 
         cutoff_str = (today_local - timedelta(days=3)).strftime("%Y-%m-%d")
         db.query(Match).filter(Match.match_date < cutoff_str).delete()
-        # Pulisce cache vecchie v1/v2/v3 per forzare il caricamento pulito v4 (senza ex giocatori Celtics!)
-        db.query(PlayerCache).filter(~PlayerCache.team_id.like("v4_%")).delete(synchronize_session=False)
+        db.query(PlayerCache).filter(~PlayerCache.team_id.like("v5_%")).delete(synchronize_session=False)
         for bad in db.query(ExternalScorer).all():
             if len(bad.team_name or "") <= 3 or bad.team_name == "Bundesliga":
                 db.delete(bad)
