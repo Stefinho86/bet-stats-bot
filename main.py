@@ -14,7 +14,8 @@ from database import (
 )
 from fetchers import sync_all_data, run_diagnostics, SYNC_STATUS
 from engine import (
-    analyze_match, analyze_football_scorers, analyze_basketball_players, format_match_stats_comparison
+    analyze_match, analyze_football_scorers, analyze_basketball_players,
+    format_match_stats_comparison, format_form_it
 )
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", level=logging.INFO)
@@ -23,13 +24,12 @@ logger = logging.getLogger(__name__)
 GIORNI_IT = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
 STATO_IT = {
     "SCHEDULED": "In programma",
-    "LIVE": "🔴 LIVE",
+    "LIVE": "🔴 IN CORSO",
     "FINAL": "Terminata",
 }
 
 
 def format_date_it(iso_date_str: str) -> str:
-    """Converte YYYY-MM-DD in formato italiano 'Dom 20/12/2026'."""
     try:
         d = datetime.strptime(iso_date_str, "%Y-%m-%d").date()
         return f"{GIORNI_IT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
@@ -38,7 +38,6 @@ def format_date_it(iso_date_str: str) -> str:
 
 
 def format_kickoff_it(kickoff_utc: datetime | None, fallback_date: str) -> tuple[str, str]:
-    """Converte kickoff_utc (naive UTC) in Ora Italiana (Europe/Rome) -> ('Dom 20/12/2026', '20:45')."""
     if not kickoff_utc:
         return format_date_it(fallback_date), "--:--"
     dt_it = kickoff_utc.replace(tzinfo=timezone.utc).astimezone(TZ)
@@ -57,9 +56,9 @@ async def _safe_edit(q, text: str, reply_markup=None, parse_mode="HTML"):
 
 def _sync_banner() -> str:
     if SYNC_STATUS["running"]:
-        return f"⏳ <b>SCARICAMENTO DATI IN CORSO</b> (avviato il {SYNC_STATUS['started_at']})... Attendi il completamento!\n\n"
+        return f"⏳ <b>SCARICAMENTO DATI IN CORSO</b> (avviato il {SYNC_STATUS['started_at']})... Attendi il messaggio di fine!\n\n"
     if SYNC_STATUS["last_finished"]:
-        return f"✅ <i>Dati aggiornati: {SYNC_STATUS['last_finished']} (ora italiana)</i>\n\n"
+        return f"✅ <i>Dati aggiornati al {SYNC_STATUS['last_finished']}</i>\n\n"
     return ""
 
 
@@ -67,43 +66,44 @@ def _format_sync_done(counts: dict) -> str:
     now_it = datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
     return (
         f"✅ <b>Scaricamento completato! ({now_it})</b>\n"
-        "Il bot è pronto all'uso.\n\n"
-        f"📅 <b>Calendario prossimi 7 giorni:</b>\n"
+        "Il bot è aggiornato e pronto all'uso.\n\n"
+        f"📅 <b>Partite nei prossimi 7 giorni:</b>\n"
         f"   • ⚽ Calcio: <b>{counts.get('football', 0)}</b> | 🏀 Basket: <b>{counts.get('basketball', 0)}</b> | 🎾 Tennis: <b>{counts.get('tennis', 0)}</b>\n"
-        f"🧠 <b>Archivio &amp; Giocatori:</b>\n"
-        f"   • Gare archiviate: <b>{counts.get('history', 0)}</b> | Squadre: <b>{counts.get('int_teams', 0)}</b>\n"
-        f"   • Marcatori Esterni: <b>{counts.get('ext_scorers', 0)}</b> | Interni: <b>{counts.get('int_players', 0)}</b>"
+        f"🧠 <b>Database Statistiche:</b>\n"
+        f"   • Partite storiche analizzate: <b>{counts.get('history', 0)}</b> ({counts.get('int_teams', 0)} squadre)\n"
+        f"   • Marcatori stagionali (senza portieri): <b>{counts.get('ext_scorers', 0)}</b>"
     )
 
 
 def format_match_card(match: Match, analysis: dict) -> str:
     d_it, t_it = format_kickoff_it(match.kickoff_utc, match.match_date)
     st_lbl = STATO_IT.get(match.status, match.status)
-    score_str = f" (Ris: <b>{match.home_score}-{match.away_score}</b>)" if (match.home_score is not None and match.away_score is not None) else ""
+    score_str = f" — Risultato: <b>{match.home_score}-{match.away_score}</b>" if (match.home_score is not None and match.away_score is not None) else ""
 
     lines = [
         f"🏆 <b>{html.escape(match.league_name)}</b>",
         f"🆚 <b>{html.escape(match.home_team)}</b> vs <b>{html.escape(match.away_team)}</b>",
-        f"🗓 <code>{d_it}</code> ore <code>{t_it}</code> (IT) | Stato: <code>{st_lbl}</code>{score_str}",
+        f"🗓 <code>{d_it}</code> ore <code>{t_it}</code> | {st_lbl}{score_str}",
         "",
         analysis["summary"],
+        "\n🎯 <b>LE 3 SCOMMESSE CONSIGLIATE DALLE STATISTICHE</b>",
     ]
 
-    if match.home_record or match.away_record:
-        lines.append(f"📋 <b>Bilancio:</b> <code>{match.home_record or '-'}</code> vs <code>{match.away_record or '-'}</code>")
-
-    lines.append("\n🎯 <b>LE 3 SCOMMESSE CONSIGLIATE</b>")
     tier_meta = [
-        ("easy", "🟢 <b>FACILE (Basso Rischio)</b>"),
-        ("medium", "🟡 <b>MEDIA (Equilibrata)</b>"),
-        ("hard", "🔴 <b>DIFFICILE (Quota Alta)</b>"),
+        ("easy", "🟢 <b>1. GIOCATA PRUDENTE (Alta Probabilità)</b>"),
+        ("medium", "🟡 <b>2. GIOCATA EQUILIBRATA (Rischio Medio)</b>"),
+        ("hard", "🔴 <b>3. GIOCATA AMBIZIOSA (Quota Alta)</b>"),
     ]
     for key, title in tier_meta:
         p = analysis["picks"][key]
-        badge = f" 🔥 <b>VALUE BET (+{p['ev']*100:.1f}% EV)</b>" if p["is_value"] else ""
+        q_lbl = "Quota bookmaker" if p.get("real_q") else "Quota stimata"
+        badge = f"\n   🔥 <b>OCCASIONE VALUE BET (+{p['ev']*100:.0f}% vantaggio sulla quota!)</b>" if p["is_value"] else ""
+        desc_line = f"\n   💡 <i>Cosa significa: {html.escape(p['desc'])}</i>" if p.get("desc") else ""
         lines.append(
-            f"{title}\n"
-            f"   ➔ <code>{html.escape(p['market'])}</code> | Prob: <b>{p['prob']*100:.0f}%</b> | Quota: <code>{p['odds']:.2f}</code>{badge}"
+            f"\n{title}\n"
+            f"   👉 <b>{html.escape(p['market'])}</b>\n"
+            f"   📈 Probabilità stimata: <b>{p['prob']*100:.0f}%</b> | {q_lbl}: <code>{p['odds']:.2f}</code>"
+            f"{desc_line}{badge}"
         )
 
     return "\n".join(lines)
@@ -115,26 +115,25 @@ def main_menu_kb():
         for code, cfg in LEAGUES_CONFIG.items()
     ]
     buttons.append([
-        InlineKeyboardButton("🔥 Top 3 Oggi", callback_data="cmd|top"),
-        InlineKeyboardButton("📈 ROI Bot", callback_data="cmd|roi"),
+        InlineKeyboardButton("🔥 Top 3 Partite Oggi", callback_data="cmd|top"),
+        InlineKeyboardButton("📈 Rendimento ROI", callback_data="cmd|roi"),
     ])
     buttons.append([
-        InlineKeyboardButton("📊 Stats (Esterne & Interne)", callback_data="st|menu"),
+        InlineKeyboardButton("📊 Consulta Statistiche Squadre & Marcatori", callback_data="st|menu"),
     ])
     buttons.append([
-        InlineKeyboardButton("🔄 Sync Dati", callback_data="cmd|sync"),
-        InlineKeyboardButton("🛠 Debug", callback_data="cmd|debug"),
+        InlineKeyboardButton("🔄 Aggiorna Dati (Sync)", callback_data="cmd|sync"),
+        InlineKeyboardButton("🛠 Diagnostica", callback_data="cmd|debug"),
     ])
     return InlineKeyboardMarkup(buttons)
 
 
 def stats_hub_kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🧠 Archivio Interno — Calcio", callback_data="st|int|football")],
-        [InlineKeyboardButton("🧠 Archivio Interno — Basket", callback_data="st|int|basketball")],
-        [InlineKeyboardButton("⚽ Marcatori Interni (Archivio Bot)", callback_data="st|int_pl|football")],
-        [InlineKeyboardButton("🌐 Statistiche Esterne — Calcio", callback_data="st|ext|football")],
-        [InlineKeyboardButton("🌐 Capocannonieri Esterni — Calcio", callback_data="st|ext_sc|football")],
+        [InlineKeyboardButton("⚽ Statistiche Squadre — Calcio", callback_data="st|int|football")],
+        [InlineKeyboardButton("🏀 Statistiche Squadre — Basket", callback_data="st|int|basketball")],
+        [InlineKeyboardButton("🎯 Classifica Capocannonieri Stagionali", callback_data="st|ext_sc|football")],
+        [InlineKeyboardButton("🧠 Marcatori Registrati dal Bot", callback_data="st|int_pl|football")],
         [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
     ])
 
@@ -145,20 +144,18 @@ def _build_stats_hub_text() -> str:
         h_cnt = db.query(MatchHistory).count()
         it_cnt = db.query(InternalTeamStat).count()
         ip_cnt = db.query(InternalPlayerStat).count()
-        et_cnt = db.query(TeamStat).count()
         es_cnt = db.query(ExternalScorer).count()
     finally:
         db.close()
 
     return (
         f"{_sync_banner()}"
-        "📊 <b>CENTRO STATISTICHE (Esterne &amp; Interne)</b>\n\n"
-        f"🧠 <b>Database Interno (registrato dal bot):</b>\n"
-        f"   • Partite concluse archiviate: <code>{h_cnt}</code>\n"
-        f"   • Squadre profilate: <code>{it_cnt}</code> | Marcatori registrati: <code>{ip_cnt}</code>\n\n"
-        f"🌐 <b>Database Esterno (API):</b>\n"
-        f"   • Squadre con medie stagionali: <code>{et_cnt}</code>\n"
-        f"   • Capocannonieri esterni: <code>{es_cnt}</code>"
+        "📊 <b>ARCHIVIO STATISTICHE DEL BOT</b>\n\n"
+        f"Il bot conserva in memoria tutte le partite concluse per calcolare medie gol, calci d'angolo, cartellini e stato di forma:\n\n"
+        f"• 📚 <b>Partite storiche in archivio:</b> <code>{h_cnt}</code>\n"
+        f"• 🛡 <b>Squadre analizzate:</b> <code>{it_cnt}</code>\n"
+        f"• ⚽ <b>Capocannonieri in database:</b> <code>{es_cnt}</code> (+ <code>{ip_cnt}</code> dai tabellini recenti)\n\n"
+        "Scegli cosa consultare:"
     )
 
 
@@ -168,10 +165,10 @@ def _home_text() -> str:
         f"{_sync_banner()}"
         f"👋 <b>Bet Stats Bot — Menu Principale</b>\n"
         f"🕒 Ora italiana: <code>{now_it}</code>\n\n"
-        "• ⚽ <b>Calcio</b>: 18 paesi, coppe, UEFA, FIFA + <i>Probabili Marcatori</i>\n"
-        "• 🏀 <b>Basket</b>: NBA, Italia, Coppe Europee + <i>Giocatori (Punti/Rimbalzi/Stoppate)</i>\n"
-        "• 🎾 <b>Tennis</b>: Grand Slam, ATP, WTA, Challenger\n\n"
-        "Scegli una sezione:"
+        "• ⚽ <b>Calcio</b>: 18 paesi, Coppe, UEFA e FIFA + <i>Probabili Marcatori</i>\n"
+        "• 🏀 <b>Basket</b>: NBA, Serie A LBA e Coppe Europee + <i>Punti/Rimbalzi/Stoppate Giocatori</i>\n"
+        "• 🎾 <b>Tennis</b>: Slam, ATP, WTA, Challenger/ITF\n\n"
+        "Seleziona uno sport per vedere il calendario dei prossimi 7 giorni:"
     )
 
 
@@ -192,7 +189,7 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _safe_edit(update.callback_query, txt, reply_markup=main_menu_kb())
         return
 
-    wait_txt = "⏳ <b>Scaricamento dati in corso...</b>\nSto aggiornando calendario 7 giorni, Archivio Interno e Giocatori. Ti avviso appena ho finito!"
+    wait_txt = "⏳ <b>Scaricamento dati in corso...</b>\nSto aggiornando calendario 7 giorni (Calcio, Basket, Tennis), statistiche e marcatori. Ti avviso appena ho finito!"
     if update.message:
         msg = await update.message.reply_text(wait_txt, parse_mode="HTML")
         counts = await asyncio.to_thread(sync_all_data)
@@ -221,7 +218,7 @@ def _build_top_message() -> str:
         today_it = format_date_it(today_iso)
         matches = db.query(Match).filter_by(match_date=today_iso, status="SCHEDULED").all()
         if not matches:
-            return f"{_sync_banner()}📭 Nessuna partita ancora da iniziare per oggi (<code>{today_it}</code>). Premi <b>🔄 Sync Dati</b> o esplora i prossimi giorni."
+            return f"{_sync_banner()}📭 Nessuna partita ancora da iniziare per oggi (<code>{today_it}</code>). Esplora le gare di domani dal menu sport!"
 
         scored = []
         for m in matches:
@@ -231,15 +228,15 @@ def _build_top_message() -> str:
         scored.sort(key=lambda x: x[0], reverse=True)
         top3 = scored[:3]
 
-        lines = [f"{_sync_banner()}🔥 <b>TOP 3 PARTITE DI OGGI ({today_it})</b>\n<i>Gli scarti statistici più netti:</i>\n"]
+        lines = [f"{_sync_banner()}🔥 <b>LE 3 PARTITE PIÙ INTERESSANTI DI OGGI ({today_it})</b>\n"]
         for idx, (_, m, res) in enumerate(top3, start=1):
             _, t_it = format_kickoff_it(m.kickoff_utc, m.match_date)
             easy = res["picks"]["easy"]
             med = res["picks"]["medium"]
             lines.append(
-                f"<b>{idx}. {html.escape(m.home_team)} vs {html.escape(m.away_team)}</b> (ore {t_it} - {html.escape(m.league_name)})\n"
-                f"   🟢 <code>{html.escape(easy['market'])}</code> ({easy['prob']*100:.0f}% | @{easy['odds']:.2f})\n"
-                f"   🟡 <code>{html.escape(med['market'])}</code> ({med['prob']*100:.0f}% | @{med['odds']:.2f})\n"
+                f"<b>{idx}. {html.escape(m.home_team)} vs {html.escape(m.away_team)}</b> (ore {t_it} — {html.escape(m.league_name)})\n"
+                f"   🟢 Prudente: <b>{html.escape(easy['market'])}</b> ({easy['prob']*100:.0f}% | Quota {easy['odds']:.2f})\n"
+                f"   🟡 Media: <b>{html.escape(med['market'])}</b> ({med['prob']*100:.0f}% | Quota {med['odds']:.2f})\n"
             )
         return "\n".join(lines)
     finally:
@@ -259,10 +256,10 @@ def _build_roi_message() -> str:
     try:
         graded = db.query(Prediction).filter(Prediction.outcome.in_(["WON", "LOST"])).all()
         if not graded:
-            return "📊 <b>Tracker ROI</b>\n\nAncora nessun pronostico concluso e verificato. Apri le partite di oggi: domani alle 06:00 (ora italiana) il bot calcolerà automaticamente vincite e ROI!"
+            return "📊 <b>Rendimento Storico (ROI)</b>\n\nAncora nessun pronostico concluso e verificato. Ogni mattina alle 06:00 il bot controlla i risultati finali delle partite che hai consultato e calcola automaticamente percentuale di vincita e profitto!"
 
-        lines = ["📈 <b>RENDIMENTO STORICO DEL BOT (Paper Trading)</b>\n"]
-        for tier, label in [("easy", "🟢 Facili"), ("medium", "🟡 Medie"), ("hard", "🔴 Difficili")]:
+        lines = ["📈 <b>RENDIMENTO REALE DEI CONSIGLI DEL BOT</b>\n"]
+        for tier, label in [("easy", "🟢 Giocate Prudenti"), ("medium", "🟡 Giocate Equilibrate"), ("hard", "🔴 Giocate Ambiziose")]:
             sub = [p for p in graded if p.tier == tier]
             if not sub:
                 continue
@@ -270,7 +267,8 @@ def _build_roi_message() -> str:
             profit = sum(p.profit for p in sub)
             roi = (profit / len(sub)) * 100
             lines.append(
-                f"{label}: <b>{wins}/{len(sub)}</b> vinte ({wins/len(sub)*100:.0f}%) | Profit: <code>{profit:+.2f}u</code> | ROI: <code>{roi:+.1f}%</code>"
+                f"{label}: <b>{wins} vinte su {len(sub)}</b> ({wins/len(sub)*100:.0f}%)\n"
+                f"   ➔ Bilancio: <code>{profit:+.2f} unità</code> | Resa (ROI): <code>{roi:+.1f}%</code>\n"
             )
         return "\n".join(lines)
     finally:
@@ -326,7 +324,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if action == "st":
         sub = parts[1]
-        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Centro Statistiche", callback_data="st|menu")]])
+        back_kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Torna al Centro Statistiche", callback_data="st|menu")]])
         if sub == "menu":
             await _safe_edit(q, _build_stats_hub_text(), reply_markup=stats_hub_kb())
             return
@@ -343,55 +341,29 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     .all()
                 )
                 title = "⚽ CALCIO" if sport == "football" else "🏀 BASKET"
+                unit_lbl = "gol" if sport == "football" else "pt"
                 if not rows:
-                    txt = f"🧠 <b>ARCHIVIO INTERNO — {title}</b>\n\nAncora nessuna partita conclusa archiviata. Premi 🔄 Sync Dati."
+                    txt = f"🧠 <b>STATISTICHE SQUADRE — {title}</b>\n\nAncora nessuna partita in archivio."
                 else:
-                    lines = [f"🧠 <b>ARCHIVIO INTERNO — {title} (Top 15 Squadre)</b>\n"]
+                    lines = [f"🧠 <b>MIGLIORI ATTACCHI IN ARCHIVIO — {title}</b>\n"]
                     for r in rows:
-                        extra = f" | Corner: <code>{r.corners_for_avg:.1f}</code> | O2.5: <code>{r.over_25_pct:.0f}%</code>" if sport == "football" else ""
+                        extra = f" | Angoli: <code>{r.corners_for_avg:.1f}</code> | Over 2.5: <code>{r.over_25_pct:.0f}%</code>" if sport == "football" else ""
                         lines.append(
-                            f"• <b>{html.escape(r.team_name)}</b> ({r.games_played}G: {r.wins}V-{r.draws}P-{r.losses}S) — "
-                            f"Media <code>{r.gf_avg:.2f}</code>/<code>{r.ga_avg:.2f}</code> | <code>{r.recent_form}</code>{extra}"
+                            f"• <b>{html.escape(r.team_name)}</b> ({r.games_played} gare: {r.wins}V-{r.draws}P-{r.losses}S)\n"
+                            f"   Media: <code>{r.gf_avg:.2f}</code> {unit_lbl} fatti / <code>{r.ga_avg:.2f}</code> subiti{extra}"
                         )
                     txt = "\n".join(lines)
                 await _safe_edit(q, txt, reply_markup=back_kb)
                 return
 
             if sub == "int_pl":
-                rows = (
-                    db.query(InternalPlayerStat)
-                    .filter_by(sport="football")
-                    .order_by(InternalPlayerStat.goals.desc())
-                    .limit(20)
-                    .all()
-                )
+                rows = db.query(InternalPlayerStat).filter_by(sport="football").order_by(InternalPlayerStat.goals.desc()).limit(20).all()
                 if not rows:
-                    txt = "⚽ <b>MARCATORI INTERNI (Archivio Bot)</b>\n\nNessun gol ancora registrato nei tabellini archiviati."
+                    txt = "⚽ <b>MARCATORI REGISTRATI DAL BOT</b>\n\nQuesta classifica si popola automaticamente man mano che il bot registra i tabellini delle partite concluse giorno dopo giorno."
                 else:
-                    lines = ["⚽ <b>TOP MARCATORI REGISTRATI DAL BOT</b>\n"]
+                    lines = ["⚽ <b>MARCATORI REGISTRATI DAI TABELLINI RECENTI</b>\n"]
                     for idx, r in enumerate(rows, start=1):
-                        lines.append(f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <code>{r.goals}</code> gol")
-                    txt = "\n".join(lines)
-                await _safe_edit(q, txt, reply_markup=back_kb)
-                return
-
-            if sub == "ext":
-                sport = parts[2]
-                rows = (
-                    db.query(TeamStat)
-                    .filter_by(sport=sport)
-                    .order_by(TeamStat.points_for_avg.desc())
-                    .limit(15)
-                    .all()
-                )
-                if not rows:
-                    txt = "🌐 <b>STATISTICHE ESTERNE</b>\n\nLe statistiche stagionali complete sono attive nell'Archivio Interno!"
-                else:
-                    lines = ["🌐 <b>TOP ATTACCHI (Statistiche Esterne)</b>\n"]
-                    for r in rows:
-                        lines.append(
-                            f"• <b>{html.escape(r.team_name)}</b> ({r.league_code}) — <code>{r.points_for_avg:.2f}</code> fatti / <code>{r.points_against_avg:.2f}</code> subiti ({r.games_played}G)"
-                        )
+                        lines.append(f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <b>{r.goals} gol</b>")
                     txt = "\n".join(lines)
                 await _safe_edit(q, txt, reply_markup=back_kb)
                 return
@@ -399,13 +371,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sub == "ext_sc":
                 rows = db.query(ExternalScorer).order_by(ExternalScorer.goals.desc()).limit(20).all()
                 if not rows:
-                    txt = "🌐 <b>CAPOCANNONIERI ESTERNI</b>\n\nAncora vuoti. Premi 🔄 Sync Dati."
+                    txt = "🎯 <b>CAPOCANNONIERI STAGIONALI</b>\n\nPremi 🔄 Aggiorna Dati per caricare i marcatori."
                 else:
-                    lines = ["🌐 <b>TOP CAPOCANNONIERI ESTERNI</b>\n"]
+                    lines = ["🎯 <b>TOP 20 CAPOCANNONIERI D'EUROPA (Stagione in corso)</b>\n"]
                     for idx, r in enumerate(rows, start=1):
-                        lines.append(
-                            f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <code>{r.goals}</code> gol"
-                        )
+                        lines.append(f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <b>{r.goals} gol</b>")
                     txt = "\n".join(lines)
                 await _safe_edit(q, txt, reply_markup=back_kb)
                 return
@@ -424,26 +394,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 row.append(InlineKeyboardButton(items[i + 1][1]["label"], callback_data=f"ct|{sport}|{items[i + 1][0]}"))
             kb.append(row)
         kb.append([InlineKeyboardButton("⬅️ Menu Principale", callback_data="home")])
-        await _safe_edit(
-            q,
-            f"{_sync_banner()}{LEAGUES_CONFIG[sport]['label']} — Seleziona Paese / Competizione:",
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
+        await _safe_edit(q, f"{_sync_banner()}{LEAGUES_CONFIG[sport]['label']} — Seleziona Nazione o Circuito:", reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action == "ct":
         sport, c_code = parts[1], parts[2]
         c_cfg = LEAGUES_CONFIG[sport]["countries"][c_code]
-        kb = [
-            [InlineKeyboardButton(f"🏆 {l['name']}", callback_data=f"lg|{sport}|{c_code}|{l['code']}")]
-            for l in c_cfg["leagues"]
-        ]
+        kb = [[InlineKeyboardButton(f"🏆 {l['name']}", callback_data=f"lg|{sport}|{c_code}|{l['code']}")] for l in c_cfg["leagues"]]
         kb.append([InlineKeyboardButton("⬅️ Indietro", callback_data=f"sp|{sport}")])
-        await _safe_edit(
-            q,
-            f"{c_cfg['label']} — Seleziona Campionato / Coppa:",
-            reply_markup=InlineKeyboardMarkup(kb),
-        )
+        await _safe_edit(q, f"{c_cfg['label']} — Seleziona Competizione:", reply_markup=InlineKeyboardMarkup(kb))
         return
 
     if action == "lg":
@@ -460,8 +419,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     cnt = db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str).count()
                 giorno_it = f"{GIORNI_IT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
-                label = f"📅 {giorno_it} ({cnt} gare)"
-                kb.append([InlineKeyboardButton(label, callback_data=f"dy|{sport}|{c_code}|{league_code}|{d_str}")])
+                kb.append([InlineKeyboardButton(f"📅 {giorno_it} ({cnt} partite)", callback_data=f"dy|{sport}|{c_code}|{league_code}|{d_str}")])
             kb.append([InlineKeyboardButton("⬅️ Indietro", callback_data=f"ct|{sport}|{c_code}")])
             await _safe_edit(q, "Seleziona il giorno (prossimi 7 giorni — ora italiana):", reply_markup=InlineKeyboardMarkup(kb))
         finally:
@@ -479,17 +437,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 matches = db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str).order_by(Match.kickoff_utc.asc()).all()
 
             if not matches:
-                kb = [[InlineKeyboardButton("⬅️ Cambia Giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")]]
-                await _safe_edit(q, f"Nessuna partita in programma per <code>{d_it}</code>.", reply_markup=InlineKeyboardMarkup(kb))
+                kb = [[InlineKeyboardButton("⬅️ Scegli un altro giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")]]
+                await _safe_edit(q, f"Nessuna partita in calendario per <b>{d_it}</b> in questa competizione.", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
             kb = []
-            for m in matches[:25]:
+            for m in matches[:30]:
                 _, t_it = format_kickoff_it(m.kickoff_utc, m.match_date)
-                btn_lbl = f"🕒 {t_it} | {m.home_team} vs {m.away_team}"
-                kb.append([InlineKeyboardButton(btn_lbl, callback_data=f"mt|{m.id}|{c_code}")])
+                kb.append([InlineKeyboardButton(f"🕒 {t_it} | {m.home_team} - {m.away_team}", callback_data=f"mt|{m.id}|{c_code}")])
             kb.append([InlineKeyboardButton("⬅️ Cambia Giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")])
-            await _safe_edit(q, f"📅 Partite di <b>{d_it}</b> (ora italiana) — clicca per statistiche e 3 scommesse:", reply_markup=InlineKeyboardMarkup(kb))
+            await _safe_edit(q, f"📅 Partite di <b>{d_it}</b> — tocca una gara per l'analisi completa:", reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
@@ -509,11 +466,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             kb = []
             if m.sport == "football":
-                kb.append([InlineKeyboardButton("⚽ Probabili Marcatori", callback_data=f"sc|{m.id}|{c_code}")])
+                kb.append([InlineKeyboardButton("⚽ Vedi Probabili Marcatori", callback_data=f"sc|{m.id}|{c_code}")])
             elif m.sport == "basketball":
-                kb.append([InlineKeyboardButton("🏀 Giocatori (Punti · Rimbalzi · Stoppate)", callback_data=f"pl|{m.id}|{c_code}")])
-            kb.append([InlineKeyboardButton("📊 Stats Esterne vs Interne", callback_data=f"ms|{m.id}|{c_code}")])
-            kb.append([InlineKeyboardButton("⬅️ Torna alle partite", callback_data=f"dy|{m.sport}|{c_code}|{back_league}|{m.match_date}")])
+                kb.append([InlineKeyboardButton("🏀 Vedi Punti · Rimbalzi · Stoppate Giocatori", callback_data=f"pl|{m.id}|{c_code}")])
+            kb.append([InlineKeyboardButton("📊 Scheda Statistica Dettagliata Squadre", callback_data=f"ms|{m.id}|{c_code}")])
+            kb.append([InlineKeyboardButton("⬅️ Torna alla lista partite", callback_data=f"dy|{m.sport}|{c_code}|{back_league}|{m.match_date}")])
             kb.append([InlineKeyboardButton("🏠 Menu Principale", callback_data="home")])
             await _safe_edit(q, card, reply_markup=InlineKeyboardMarkup(kb))
         finally:
@@ -530,7 +487,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         finally:
             db.close()
         kb = [
-            [InlineKeyboardButton("⬅️ Torna alla Scheda Partita", callback_data=f"mt|{match_id}|{c_code}")],
+            [InlineKeyboardButton("⬅️ Torna ai 3 Pronostici", callback_data=f"mt|{match_id}|{c_code}")],
             [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
         ]
         await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
@@ -539,10 +496,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "sc":
         match_id = int(parts[1])
         c_code = parts[2] if len(parts) > 2 else "it"
-        await _safe_edit(q, "⏳ Analisi probabili marcatori in corso...")
+        await _safe_edit(q, "⏳ Calcolo probabili marcatori (escludendo portieri e difensori)...")
         txt = await asyncio.to_thread(_run_scorers_sync, match_id)
         kb = [
-            [InlineKeyboardButton("⬅️ Torna alla Scheda Partita", callback_data=f"mt|{match_id}|{c_code}")],
+            [InlineKeyboardButton("⬅️ Torna ai 3 Pronostici", callback_data=f"mt|{match_id}|{c_code}")],
             [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
         ]
         await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
@@ -551,10 +508,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "pl":
         match_id = int(parts[1])
         c_code = parts[2] if len(parts) > 2 else "us"
-        await _safe_edit(q, "⏳ Calcolo proiezioni Punti, Rimbalzi e Stoppate in corso...")
+        await _safe_edit(q, "⏳ Calcolo proiezioni Punti, Rimbalzi e Stoppate dei giocatori...")
         txt = await asyncio.to_thread(_run_bask_players_sync, match_id)
         kb = [
-            [InlineKeyboardButton("⬅️ Torna alla Scheda Partita", callback_data=f"mt|{match_id}|{c_code}")],
+            [InlineKeyboardButton("⬅️ Torna ai 3 Pronostici", callback_data=f"mt|{match_id}|{c_code}")],
             [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
         ]
         await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
@@ -600,11 +557,11 @@ async def job_morning_top(context: ContextTypes.DEFAULT_TYPE):
 async def post_init(app: Application):
     await app.bot.set_my_commands([
         BotCommand("start", "Menu principale (Sport e Campionati)"),
-        BotCommand("top", "Top 3 partite migliori di oggi"),
-        BotCommand("stats", "Centro Statistiche (Esterne & Interne)"),
+        BotCommand("top", "Le 3 partite migliori di oggi"),
+        BotCommand("stats", "Archivio Statistiche Squadre e Marcatori"),
         BotCommand("roi", "Rendimento storico del bot (ROI)"),
         BotCommand("sync", "Aggiorna subito tutti i dati"),
-        BotCommand("debug", "Diagnostica API e stato database"),
+        BotCommand("debug", "Diagnostica API e database"),
     ])
 
 
