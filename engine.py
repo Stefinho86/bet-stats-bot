@@ -2,7 +2,7 @@ import html
 import json
 import math
 from database import Match, TeamStat, InternalTeamStat, Prediction
-from fetchers import normalize_team_key, get_football_team_scorers, get_basketball_team_players
+from fetchers import normalize_team_key, teams_match, get_football_team_scorers, get_basketball_team_players
 
 
 def _poisson(k: int, lam: float) -> float:
@@ -17,15 +17,13 @@ def _form_bonus(form_str: str) -> float:
     pts = sum(3 if c == "W" else (1 if c == "D" else 0) for c in form_str[-5:].upper())
     max_pts = len(form_str[-5:]) * 3
     ratio = pts / max_pts if max_pts > 0 else 0.5
-    return 0.90 + (ratio * 0.20)
+    return 0.88 + (ratio * 0.24)  # Da 0.88 (5 sconfitte) a 1.12 (5 vittorie)
 
 
 def _find_ext_stat(db, sport: str, league_code: str, team_name: str) -> TeamStat | None:
-    t_key = normalize_team_key(team_name)
     rows = db.query(TeamStat).filter_by(sport=sport, league_code=league_code).all()
     for r in rows:
-        rk = normalize_team_key(r.team_name)
-        if t_key == rk or t_key[:5] in rk or rk[:5] in t_key:
+        if teams_match(r.team_name, team_name):
             return r
     return None
 
@@ -36,26 +34,29 @@ def _find_int_stat(db, sport: str, team_name: str) -> InternalTeamStat | None:
     if exact:
         return exact
     for r in db.query(InternalTeamStat).filter_by(sport=sport).all():
-        if t_key[:5] in r.team_key or r.team_key[:5] in t_key:
+        if teams_match(r.team_name, team_name):
             return r
     return None
 
 
-def _blend_stats(ext: TeamStat | None, internal: InternalTeamStat | None, def_gf: float, def_ga: float) -> tuple[float, float, str, float]:
+def _blend_stats(ext: TeamStat | None, internal: InternalTeamStat | None, def_gf: float, def_ga: float, is_home: bool = True) -> tuple[float, float, str, float]:
     """
     Motore Ibrido: fonde statistiche ESTERNE e INTERNE (archivio bot).
-    Più partite registra il bot (n), più aumenta il peso interno: w = min(0.70, n / (n + 5)).
+    Quando ci sono gare interne, usa anche il rendimento casa/trasferta reale!
     """
     ext_gf = ext.points_for_avg if (ext and ext.points_for_avg > 0) else def_gf
     ext_ga = ext.points_against_avg if (ext and ext.points_against_avg > 0) else def_ga
 
     if internal and internal.games_played > 0:
         n = internal.games_played
-        w_int = min(0.70, n / (n + 5.0)) if ext else 1.0
-        gf = (internal.gf_avg * w_int) + (ext_gf * (1.0 - w_int))
-        ga = (internal.ga_avg * w_int) + (ext_ga * (1.0 - w_int))
-        form = internal.recent_form
-        return round(gf, 2), round(ga, 2), form, w_int
+        int_gf = internal.home_gf_avg if (is_home and internal.home_games >= 3) else (
+            internal.away_gf_avg if (not is_home and internal.away_games >= 3) else internal.gf_avg
+        )
+        int_ga = internal.ga_avg
+        w_int = min(0.75, n / (n + 4.0)) if (ext and ext.games_played > 0) else 1.0
+        gf = (int_gf * w_int) + (ext_gf * (1.0 - w_int))
+        ga = (int_ga * w_int) + (ext_ga * (1.0 - w_int))
+        return round(gf, 2), round(ga, 2), internal.recent_form, w_int
 
     return round(ext_gf, 2), round(ext_ga, 2), "", 0.0
 
@@ -91,14 +92,14 @@ def _football_lambdas(db, match: Match):
     h_int = _find_int_stat(db, "football", match.home_team)
     a_int = _find_int_stat(db, "football", match.away_team)
 
-    h_gf, h_ga, h_form_int, h_w = _blend_stats(h_ext, h_int, 1.45, 1.15)
-    a_gf, a_ga, a_form_int, a_w = _blend_stats(a_ext, a_int, 1.20, 1.35)
+    h_gf, h_ga, h_form_int, h_w = _blend_stats(h_ext, h_int, 1.45, 1.15, is_home=True)
+    a_gf, a_ga, a_form_int, a_w = _blend_stats(a_ext, a_int, 1.20, 1.35, is_home=False)
 
     h_form = h_form_int or match.home_form
     a_form = a_form_int or match.away_form
 
-    lam_h = ((h_gf + a_ga) / 2.0) * 1.10 * _form_bonus(h_form)
-    lam_a = ((a_gf + h_ga) / 2.0) * 0.92 * _form_bonus(a_form)
+    lam_h = max(0.35, ((h_gf + a_ga) / 2.0) * 1.08 * _form_bonus(h_form))
+    lam_a = max(0.30, ((a_gf + h_ga) / 2.0) * 0.94 * _form_bonus(a_form))
     return lam_h, lam_a, h_gf, h_ga, a_gf, a_ga, h_form, a_form, h_int, a_int, h_w, a_w
 
 
@@ -146,12 +147,12 @@ def analyze_football(db, match: Match) -> dict:
     h_esc, a_esc = html.escape(match.home_team), html.escape(match.away_team)
     n_h = h_int.games_played if h_int else 0
     n_a = a_int.games_played if a_int else 0
-    blend_lbl = f"🧠 <b>Motore Ibrido:</b> Archivio interno <code>{n_h}</code> vs <code>{n_a}</code> gare"
+    blend_lbl = f"🧠 <b>Archivio Interno:</b> <code>{n_h}</code> vs <code>{n_a}</code> gare reali"
     form_line = f"\n🔥 <b>Forma:</b> <code>{h_form or '-'}</code> vs <code>{a_form or '-'}</code>" if (h_form or a_form) else ""
 
     summary = (
         f"📊 <b>Gol Attesi (Poisson):</b> {h_esc} <code>{lam_h:.2f}</code> - <code>{lam_a:.2f}</code> {a_esc}\n"
-        f"📈 <b>Medie Ibride:</b> Casa <code>{h_gf:.2f}</code>/<code>{h_ga:.2f}</code> | Trasf. <code>{a_gf:.2f}</code>/<code>{a_ga:.2f}</code>\n"
+        f"📈 <b>Medie Gol (Fatti/Subiti):</b> Casa <code>{h_gf:.2f}</code>/<code>{h_ga:.2f}</code> | Trasf. <code>{a_gf:.2f}</code>/<code>{a_ga:.2f}</code>\n"
         f"{blend_lbl}{form_line}"
     )
     edge = max(abs(p_home - p_away), abs(p_o25 - 0.5))
@@ -159,7 +160,6 @@ def analyze_football(db, match: Match) -> dict:
 
 
 def analyze_football_scorers(db, match: Match) -> str:
-    """Sezione dedicata Probabili Marcatori (Football-Data + Archivio Interno + Rosa Reale TheSportsDB)."""
     lam_h, lam_a, *_ = _football_lambdas(db, match)
 
     h_players = get_football_team_scorers(db, match.league_code, match.home_team, match.home_team_id)
@@ -194,7 +194,7 @@ def analyze_football_scorers(db, match: Match) -> str:
         for prob_score, fair_q, p in scored_list[:4]:
             g_info = []
             if p["ext_goals"] > 0:
-                g_info.append(f"{p['ext_goals']}G est.")
+                g_info.append(f"{p['ext_goals']}G stag.")
             if p["int_goals"] > 0:
                 g_info.append(f"{p['int_goals']}G bot")
             tag = " / ".join(g_info) if g_info else p["pos"][:14]
@@ -209,7 +209,7 @@ def analyze_football_scorers(db, match: Match) -> str:
     ]
     lines.extend(_format_team(match.home_team, h_players, lam_h))
     lines.extend(_format_team(match.away_team, a_players, lam_a))
-    lines.append("\n<i>Fonti combinate: Capocannonieri esterni + Archivio gol del bot + Ruolo rosa reale (Poisson).</i>")
+    lines.append("\n<i>Fonti combinate: Understat/Football-Data + Archivio gol del bot + Poisson.</i>")
     return "\n".join(lines)
 
 
@@ -222,8 +222,8 @@ def analyze_basketball(db, match: Match) -> dict:
     h_int = _find_int_stat(db, "basketball", match.home_team)
     a_int = _find_int_stat(db, "basketball", match.away_team)
 
-    h_pf, h_pa, h_form, _ = _blend_stats(h_ext, h_int, def_pts, def_pts)
-    a_pf, a_pa, a_form, _ = _blend_stats(a_ext, a_int, def_pts - 1.5, def_pts)
+    h_pf, h_pa, h_form, _ = _blend_stats(h_ext, h_int, def_pts, def_pts, is_home=True)
+    a_pf, a_pa, a_form, _ = _blend_stats(a_ext, a_int, def_pts - 1.5, def_pts, is_home=False)
 
     proj_h = ((h_pf + a_pa) / 2.0) + 2.8 - (3.5 if match.home_b2b else 0.0)
     proj_a = ((a_pf + h_pa) / 2.0) - (3.5 if match.away_b2b else 0.0)
@@ -266,7 +266,6 @@ def analyze_basketball(db, match: Match) -> dict:
 
 
 def analyze_basketball_players(db, match: Match) -> str:
-    """Proiezioni Punti, Rimbalzi e Stoppate basate su rosa reale, ruolo e ritmo atteso della squadra."""
     is_nba = match.league_code == "nba"
     base_team_pts = 112.0 if is_nba else 81.0
 
@@ -278,7 +277,6 @@ def analyze_basketball_players(db, match: Match) -> str:
     h_players = get_basketball_team_players(db, match.league_code, match.home_team, match.home_team_id)
     a_players = get_basketball_team_players(db, match.league_code, match.away_team, match.away_team_id)
 
-    # Quote di produzione per ruolo rispetto ai punti di squadra
     role_profile = {
         "PG": (0.19, 4.4, 0.3),
         "SG": (0.20, 4.2, 0.4),
@@ -296,7 +294,6 @@ def analyze_basketball_players(db, match: Match) -> str:
         mult = 0.94 if is_b2b else 1.0
         for idx, p in enumerate(players[:4]):
             pts_share, reb_base, blk_base = role_profile.get(p["pos"], (0.16, 4.8, 0.5))
-            # Scala leggermente per gerarchia rosa (1°/2° giocatore più minutaggio)
             star_boost = max(0.85, 1.12 - idx * 0.08)
             scale_league = 1.0 if is_nba else 0.74
             proj_pts = round(team_pts * pts_share * star_boost * mult, 1)
@@ -330,7 +327,6 @@ def analyze_tennis(db, match: Match) -> dict:
     p2_int = _find_int_stat(db, "tennis", match.away_team)
 
     rank_diff = math.log(max(r2, 1) + 1) - math.log(max(r1, 1) + 1)
-    # Bonus forma interna se il bot ha registrato vittorie recenti
     wr1 = (p1_int.wins / p1_int.games_played) if (p1_int and p1_int.games_played > 0) else 0.5
     wr2 = (p2_int.wins / p2_int.games_played) if (p2_int and p2_int.games_played > 0) else 0.5
     p1 = 1.0 / (1.0 + math.exp(-(rank_diff * 1.15 + (wr1 - wr2) * 1.2)))
@@ -364,7 +360,6 @@ def analyze_tennis(db, match: Match) -> dict:
 
 
 def format_match_stats_comparison(db, match: Match) -> str:
-    """Scheda consultabile che mostra nel dettaglio le Statistiche ESTERNE vs INTERNE (Archivio Bot) per il match."""
     lines = [
         "📊 <b>CONFRONTO STATISTICHE (Esterne vs Interne)</b>",
         f"🆚 <b>{html.escape(match.home_team)}</b> vs <b>{html.escape(match.away_team)}</b>\n",
