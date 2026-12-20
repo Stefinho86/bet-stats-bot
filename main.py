@@ -10,7 +10,7 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Cont
 from config import BOT_TOKEN, ADMIN_CHAT_ID, LEAGUES_CONFIG, TZ, ROLLING_DAYS
 from database import init_db, SessionLocal, Match, Prediction
 from fetchers import sync_all_data
-from engine import analyze_match, analyze_football_scorers, analyze_basketball_players
+from fetchers import sync_all_data, run_diagnostics
 
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
