@@ -83,10 +83,14 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text("⏳ Sincronizzazione completa 7 giorni (campionati + coppe) in corso... ci vogliono ~40 secondi.")
-    await asyncio.to_thread(sync_all_data)
-    await msg.edit_text("✅ Dati aggiornati! Usa /start per navigare o /top per le migliori gare di oggi.")
-
+    msg = await update.message.reply_text("⏳ Sincronizzazione completa 7 giorni in corso... (~40 secondi)")
+    counts = await asyncio.to_thread(sync_all_data)
+    await msg.edit_text(
+        f"✅ Dati aggiornati!\n"
+        f"⚽ Calcio: <b>{counts.get('football', 0)}</b> | 🏀 Basket: <b>{counts.get('basketball', 0)}</b> | 🎾 Tennis: <b>{counts.get('tennis', 0)}</b>\n\n"
+        f"Usa /start per navigare o /top per le migliori gare di oggi.",
+        parse_mode="HTML",
+    )
 
 def _build_top_message() -> str:
     db = SessionLocal()
