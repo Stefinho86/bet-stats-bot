@@ -92,6 +92,11 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
+async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("⏳ Eseguo test live sulle API...")
+    report = await asyncio.to_thread(run_diagnostics)
+    await msg.edit_text(report, parse_mode="HTML")
+
 def _build_top_message() -> str:
     db = SessionLocal()
     try:
@@ -354,6 +359,7 @@ def main():
     app.add_handler(CommandHandler("sync", cmd_sync))
     app.add_handler(CommandHandler("top", cmd_top))
     app.add_handler(CommandHandler("roi", cmd_roi))
+    app.add_handler(CommandHandler("debug", cmd_debug))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
     app.job_queue.run_once(job_daily_sync, when=5)
