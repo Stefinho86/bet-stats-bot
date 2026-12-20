@@ -1,20 +1,22 @@
 import os
 from zoneinfo import ZoneInfo
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///local_betbot.db")
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+ADMIN_CHAT_ID = (os.getenv("ADMIN_CHAT_ID") or "").strip()
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip().strip('"').strip("'")
+if not DATABASE_URL:
+    DATABASE_URL = "sqlite:///local_betbot.db"
 
 if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
 
-ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")      # Quote reali (500 req/mese gratis)
-API_SPORTS_KEY = os.getenv("API_SPORTS_KEY", "")  # Basket Italia/Europa e Serie C (100 req/gg gratis)
+ODDS_API_KEY = (os.getenv("ODDS_API_KEY") or "").strip()            # Quote reali + calendario 0 crediti
+FOOTBALL_DATA_KEY = (os.getenv("FOOTBALL_DATA_KEY") or "").strip()  # Classifiche e marcatori reali (gratis)
 
 TZ = ZoneInfo("Europe/Rome")
 ROLLING_DAYS = 7
 
-# Sport -> Paese/Categoria (chiave breve) -> Campionati + Coppe Nazionali / Internazionali
+# Sport -> Paese/Categoria -> Leghe (con codici ESPN, The Odds API e Football-Data.org)
 LEAGUES_CONFIG = {
     "football": {
         "label": "⚽ Calcio",
@@ -22,16 +24,15 @@ LEAGUES_CONFIG = {
             "it": {
                 "label": "🇮🇹 Italia",
                 "leagues": [
-                    {"code": "ita.1", "name": "Serie A", "odds_key": "soccer_italy_serie_a"},
+                    {"code": "ita.1", "name": "Serie A", "odds_key": "soccer_italy_serie_a", "fd_code": "SA"},
                     {"code": "ita.2", "name": "Serie B", "odds_key": "soccer_italy_serie_b"},
                     {"code": "ita.coppa_italia", "name": "Coppa Italia"},
-                    {"code": "ita_c", "name": "Serie C (API-Sports)", "source": "apisports_fb", "api_id": 138},
                 ],
             },
             "es": {
                 "label": "🇪🇸 Spagna",
                 "leagues": [
-                    {"code": "esp.1", "name": "La Liga", "odds_key": "soccer_spain_la_liga"},
+                    {"code": "esp.1", "name": "La Liga", "odds_key": "soccer_spain_la_liga", "fd_code": "PD"},
                     {"code": "esp.2", "name": "La Liga 2", "odds_key": "soccer_spain_segunda_division"},
                     {"code": "esp.copa_del_rey", "name": "Copa del Rey"},
                 ],
@@ -39,8 +40,8 @@ LEAGUES_CONFIG = {
             "en": {
                 "label": "🇬🇧 Inghilterra",
                 "leagues": [
-                    {"code": "eng.1", "name": "Premier League", "odds_key": "soccer_epl"},
-                    {"code": "eng.2", "name": "Championship", "odds_key": "soccer_efl_champ"},
+                    {"code": "eng.1", "name": "Premier League", "odds_key": "soccer_epl", "fd_code": "PL"},
+                    {"code": "eng.2", "name": "Championship", "odds_key": "soccer_efl_champ", "fd_code": "ELC"},
                     {"code": "eng.3", "name": "League One", "odds_key": "soccer_england_league1"},
                     {"code": "eng.4", "name": "League Two", "odds_key": "soccer_england_league2"},
                     {"code": "eng.5", "name": "National League"},
@@ -51,7 +52,7 @@ LEAGUES_CONFIG = {
             "fr": {
                 "label": "🇫🇷 Francia",
                 "leagues": [
-                    {"code": "fra.1", "name": "Ligue 1", "odds_key": "soccer_france_ligue_one"},
+                    {"code": "fra.1", "name": "Ligue 1", "odds_key": "soccer_france_ligue_one", "fd_code": "FL1"},
                     {"code": "fra.2", "name": "Ligue 2", "odds_key": "soccer_france_ligue_two"},
                     {"code": "fra.coupe_de_france", "name": "Coupe de France"},
                 ],
@@ -59,10 +60,9 @@ LEAGUES_CONFIG = {
             "de": {
                 "label": "🇩🇪 Germania",
                 "leagues": [
-                    {"code": "ger.1", "name": "Bundesliga", "odds_key": "soccer_germany_bundesliga"},
+                    {"code": "ger.1", "name": "Bundesliga", "odds_key": "soccer_germany_bundesliga", "fd_code": "BL1"},
                     {"code": "ger.2", "name": "2. Bundesliga", "odds_key": "soccer_germany_bundesliga2"},
                     {"code": "ger.dfb_pokal", "name": "DFB-Pokal (Coppa)"},
-                    {"code": "ger_3", "name": "3. Liga (API-Sports)", "source": "apisports_fb", "api_id": 80},
                 ],
             },
             "be": {
@@ -76,7 +76,7 @@ LEAGUES_CONFIG = {
             "nl": {
                 "label": "🇳🇱 Olanda",
                 "leagues": [
-                    {"code": "ned.1", "name": "Eredivisie", "odds_key": "soccer_netherlands_eredivisie"},
+                    {"code": "ned.1", "name": "Eredivisie", "odds_key": "soccer_netherlands_eredivisie", "fd_code": "DED"},
                     {"code": "ned.2", "name": "Eerste Divisie"},
                     {"code": "ned.cup", "name": "KNVB Beker (Coppa)"},
                 ],
@@ -111,7 +111,7 @@ LEAGUES_CONFIG = {
             "pt": {
                 "label": "🇵🇹 Portogallo",
                 "leagues": [
-                    {"code": "por.1", "name": "Primeira Liga", "odds_key": "soccer_portugal_primeira_liga"},
+                    {"code": "por.1", "name": "Primeira Liga", "odds_key": "soccer_portugal_primeira_liga", "fd_code": "PPL"},
                     {"code": "por.2", "name": "Liga Portugal 2"},
                     {"code": "por.taca.portugal", "name": "Taça de Portugal"},
                 ],
@@ -176,7 +176,7 @@ LEAGUES_CONFIG = {
             "eu": {
                 "label": "🇪🇺 Coppe Europee",
                 "leagues": [
-                    {"code": "uefa.champions", "name": "Champions League", "odds_key": "soccer_uefa_champs_league"},
+                    {"code": "uefa.champions", "name": "Champions League", "odds_key": "soccer_uefa_champs_league", "fd_code": "CL"},
                     {"code": "uefa.europa", "name": "Europa League", "odds_key": "soccer_uefa_europa_league"},
                     {"code": "uefa.europa.conf", "name": "Conference League", "odds_key": "soccer_uefa_europa_conference_league"},
                     {"code": "uefa.super_cup", "name": "Supercoppa Europea"},
@@ -185,7 +185,7 @@ LEAGUES_CONFIG = {
             "fifa": {
                 "label": "🌍 FIFA / Nazionali",
                 "leagues": [
-                    {"code": "fifa.world", "name": "Coppa del Mondo FIFA", "odds_key": "soccer_fifa_world_cup"},
+                    {"code": "fifa.world", "name": "Coppa del Mondo FIFA", "odds_key": "soccer_fifa_world_cup", "fd_code": "WC"},
                     {"code": "fifa.cwc", "name": "Mondiale per Club FIFA"},
                     {"code": "fifa.worldq.uefa", "name": "Qualificazioni Mondiali UEFA"},
                     {"code": "uefa.nations", "name": "UEFA Nations League", "odds_key": "soccer_uefa_nations_league"},
@@ -206,16 +206,16 @@ LEAGUES_CONFIG = {
             "it": {
                 "label": "🇮🇹 Italia",
                 "leagues": [
-                    {"code": "lba", "name": "Serie A LBA", "source": "apisports_bk", "api_id": 52},
-                    {"code": "ita_a2", "name": "Serie A2", "source": "apisports_bk", "api_id": 53},
+                    {"code": "lba", "name": "Serie A LBA"},
+                    {"code": "ita_a2", "name": "Serie A2"},
                 ],
             },
             "eu": {
                 "label": "🇪🇺 Coppe Europee",
                 "leagues": [
-                    {"code": "euroleague", "name": "Eurolega", "odds_key": "basketball_euroleague", "source": "apisports_bk", "api_id": 120},
-                    {"code": "eurocup", "name": "EuroCup", "source": "apisports_bk", "api_id": 194},
-                    {"code": "bcl", "name": "FIBA Champions League", "source": "apisports_bk", "api_id": 202},
+                    {"code": "euroleague", "name": "Eurolega", "odds_key": "basketball_euroleague"},
+                    {"code": "eurocup", "name": "EuroCup"},
+                    {"code": "bcl", "name": "FIBA Champions League"},
                 ],
             },
         },
