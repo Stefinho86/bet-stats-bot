@@ -8,18 +8,25 @@ from database import SessionLocal, Match, TeamStat, PlayerCache, Prediction
 
 logger = logging.getLogger(__name__)
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "Mozilla/5.0 (BetStatsBot/3.1)"})
+HTTP.headers.update({
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+})
 
 SLAM_KEYWORDS = ("australian open", "french open", "roland garros", "wimbledon", "us open")
 
 
-def _safe_get(url: str, params=None, headers=None, timeout=10):
+def _safe_get(url: str, params=None, headers=None, timeout=10, log_err=False):
     try:
         r = HTTP.get(url, params=params, headers=headers, timeout=timeout)
         if r.status_code == 200:
             return r.json()
+        if log_err:
+            logger.warning("HTTP %s su %s (params=%s)", r.status_code, url, params)
     except Exception as e:
-        logger.debug("Fetch saltato su %s: %s", url, e)
+        if log_err:
+            logger.warning("Eccezione fetch su %s: %s", url, e)
     return None
 
 
@@ -109,20 +116,20 @@ def fetch_espn_matches(db, sport: str, country_code: str, league_cfg: dict, date
     league_code = league_cfg["code"]
     league_name = league_cfg["name"]
     espn_sport = "soccer" if sport == "football" else sport
+    log_main = league_code in ("ita.1", "eng.1", "nba", "atp")
 
     if sport == "football":
         date_range = f"{dates[0]}-{dates[-1]}"
         url = f"https://site.api.espn.com/apis/site/v2/sports/{espn_sport}/{league_code}/scoreboard"
-        data = _safe_get(url, params={"dates": date_range, "limit": 250})
+        data = _safe_get(url, params={"dates": date_range, "limit": 250}, log_err=log_main)
         if data:
             for event in data.get("events", []):
                 _upsert_team_event(db, sport, country_code, league_code, league_name, event)
         return
 
-    # NBA e Tennis: chiamata per singolo giorno (più affidabile su ESPN)
     for d_str in dates:
         url = f"https://site.api.espn.com/apis/site/v2/sports/{espn_sport}/{league_code}/scoreboard"
-        data = _safe_get(url, params={"dates": d_str})
+        data = _safe_get(url, params={"dates": d_str}, log_err=log_main)
         if not data:
             continue
         for event in data.get("events", []):
@@ -263,8 +270,12 @@ def fetch_apisports_basketball(db, country_code: str, league_cfg: dict, dates_is
         params={"league": league_cfg["api_id"], "season": season},
         headers=headers,
         timeout=15,
+        log_err=True,
     )
     if not data:
+        return
+    if data.get("errors"):
+        logger.warning("API-Sports Basket (%s) error: %s", league_cfg["code"], data["errors"])
         return
 
     for g in data.get("response", []):
@@ -306,9 +317,14 @@ def fetch_apisports_football(db, country_code: str, league_cfg: dict, dates_iso:
         "https://v3.football.api-sports.io/fixtures",
         params={"league": league_cfg["api_id"], "season": 2026, "from": dates_iso[0], "to": dates_iso[-1]},
         headers=headers,
+        log_err=True,
     )
     if not data:
         return
+    if data.get("errors"):
+        logger.warning("API-Sports Calcio (%s) error: %s", league_cfg["code"], data["errors"])
+        return
+
     for item in data.get("response", []):
         fix = item["fixture"]
         teams = item["teams"]
@@ -561,6 +577,47 @@ def grade_past_predictions(db):
         else:
             pred.outcome = "VOID"
             pred.profit = 0.0
+
+
+def run_diagnostics() -> str:
+    """Test rapido in tempo reale sulle API per capire subito cosa risponde ESPN / API-Sports."""
+    today = datetime.now(TZ).date()
+    d_start = today.strftime("%Y%m%d")
+    d_end = (today + timedelta(days=6)).strftime("%Y%m%d")
+    lines = [f"🛠 <b>DIAGNOSTICA API</b> (Data server: <code>{today}</code>)\n"]
+
+    tests = [
+        ("ESPN Serie A", "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1/scoreboard", {"dates": f"{d_start}-{d_end}"}),
+        ("ESPN NBA", "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard", {"dates": d_start}),
+        ("ESPN ATP", "https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard", {"dates": d_start}),
+    ]
+    for label, url, params in tests:
+        try:
+            r = HTTP.get(url, params=params, timeout=10)
+            if r.status_code == 200:
+                ev_cnt = len(r.json().get("events", []))
+                lines.append(f"• {label}: <b>HTTP 200</b> — <code>{ev_cnt}</code> eventi")
+            else:
+                lines.append(f"• {label}: <b>HTTP {r.status_code}</b> — <code>{r.text[:80]}</code>")
+        except Exception as e:
+            lines.append(f"• {label}: <b>ERRORE</b> — <code>{e}</code>")
+
+    if API_SPORTS_KEY:
+        try:
+            r = HTTP.get(
+                "https://v1.basketball.api-sports.io/games",
+                params={"league": 52, "season": "2026-2027"},
+                headers={"x-apisports-key": API_SPORTS_KEY},
+                timeout=10,
+            )
+            j = r.json() if r.status_code == 200 else {}
+            lines.append(f"• API-Sports LBA: <b>HTTP {r.status_code}</b> — resp: <code>{len(j.get('response', []))}</code> | err: <code>{j.get('errors')}</code>")
+        except Exception as e:
+            lines.append(f"• API-Sports LBA: <b>ERRORE</b> — <code>{e}</code>")
+    else:
+        lines.append("• API-Sports: <i>chiave non impostata</i>")
+
+    return "\n".join(lines)
 
 
 def sync_all_data() -> dict:
