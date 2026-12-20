@@ -1,5 +1,5 @@
 python-telegram-bot[job-queue]>=21.9
 SQLAlchemy>=2.0.36
-psycopg2-binary>=2.9.10
+psycopg[binary]>=3.2.0
 requests>=2.32.3
 tzdata>=2024.2
