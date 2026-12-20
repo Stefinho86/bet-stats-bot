@@ -1,7 +1,7 @@
 import asyncio
 import html
 import logging
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 
 from telegram import Update, BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
@@ -20,6 +20,32 @@ from engine import (
 logging.basicConfig(format="%(asctime)s [%(levelname)s] %(name)s: %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+GIORNI_IT = ["Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"]
+STATO_IT = {
+    "SCHEDULED": "In programma",
+    "LIVE": "🔴 LIVE",
+    "FINAL": "Terminata",
+}
+
+
+def format_date_it(iso_date_str: str) -> str:
+    """Converte YYYY-MM-DD in formato italiano 'Dom 20/12/2026'."""
+    try:
+        d = datetime.strptime(iso_date_str, "%Y-%m-%d").date()
+        return f"{GIORNI_IT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
+    except Exception:
+        return iso_date_str
+
+
+def format_kickoff_it(kickoff_utc: datetime | None, fallback_date: str) -> tuple[str, str]:
+    """Converte kickoff_utc (naive UTC) in Ora Italiana (Europe/Rome) -> ('Dom 20/12/2026', '20:45')."""
+    if not kickoff_utc:
+        return format_date_it(fallback_date), "--:--"
+    dt_it = kickoff_utc.replace(tzinfo=timezone.utc).astimezone(TZ)
+    d_lbl = f"{GIORNI_IT[dt_it.weekday()]} {dt_it.strftime('%d/%m/%Y')}"
+    t_lbl = dt_it.strftime("%H:%M")
+    return d_lbl, t_lbl
+
 
 async def _safe_edit(q, text: str, reply_markup=None, parse_mode="HTML"):
     try:
@@ -31,29 +57,34 @@ async def _safe_edit(q, text: str, reply_markup=None, parse_mode="HTML"):
 
 def _sync_banner() -> str:
     if SYNC_STATUS["running"]:
-        return f"⏳ <b>SCARICAMENTO DATI IN CORSO</b> (avviato alle {SYNC_STATUS['started_at']})... Attendi la fine per i dati completi!\n\n"
+        return f"⏳ <b>SCARICAMENTO DATI IN CORSO</b> (avviato il {SYNC_STATUS['started_at']})... Attendi il completamento!\n\n"
     if SYNC_STATUS["last_finished"]:
-        return f"✅ <i>Dati pronti (aggiornati alle {SYNC_STATUS['last_finished']})</i>\n\n"
+        return f"✅ <i>Dati aggiornati: {SYNC_STATUS['last_finished']} (ora italiana)</i>\n\n"
     return ""
 
 
 def _format_sync_done(counts: dict) -> str:
+    now_it = datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
     return (
-        "✅ <b>Scaricamento completato! Il bot è pronto all'uso.</b>\n\n"
-        f"📅 <b>Calendario 7 giorni:</b>\n"
+        f"✅ <b>Scaricamento completato! ({now_it})</b>\n"
+        "Il bot è pronto all'uso.\n\n"
+        f"📅 <b>Calendario prossimi 7 giorni:</b>\n"
         f"   • ⚽ Calcio: <b>{counts.get('football', 0)}</b> | 🏀 Basket: <b>{counts.get('basketball', 0)}</b> | 🎾 Tennis: <b>{counts.get('tennis', 0)}</b>\n"
-        f"🧠 <b>Archivio &amp; Marcatori:</b>\n"
+        f"🧠 <b>Archivio &amp; Giocatori:</b>\n"
         f"   • Gare archiviate: <b>{counts.get('history', 0)}</b> | Squadre: <b>{counts.get('int_teams', 0)}</b>\n"
         f"   • Marcatori Esterni: <b>{counts.get('ext_scorers', 0)}</b> | Interni: <b>{counts.get('int_players', 0)}</b>"
     )
 
 
 def format_match_card(match: Match, analysis: dict) -> str:
-    dt_local = match.kickoff_utc.strftime("%d/%m %H:%M") if match.kickoff_utc else match.match_date
+    d_it, t_it = format_kickoff_it(match.kickoff_utc, match.match_date)
+    st_lbl = STATO_IT.get(match.status, match.status)
+    score_str = f" (Ris: <b>{match.home_score}-{match.away_score}</b>)" if (match.home_score is not None and match.away_score is not None) else ""
+
     lines = [
         f"🏆 <b>{html.escape(match.league_name)}</b>",
         f"🆚 <b>{html.escape(match.home_team)}</b> vs <b>{html.escape(match.away_team)}</b>",
-        f"🗓 <code>{dt_local}</code> (UTC) | Stato: <code>{match.status}</code>",
+        f"🗓 <code>{d_it}</code> ore <code>{t_it}</code> (IT) | Stato: <code>{st_lbl}</code>{score_str}",
         "",
         analysis["summary"],
     ]
@@ -132,9 +163,11 @@ def _build_stats_hub_text() -> str:
 
 
 def _home_text() -> str:
+    now_it = datetime.now(TZ).strftime("%d/%m/%Y %H:%M")
     return (
         f"{_sync_banner()}"
-        "👋 <b>Bet Stats Bot — Menu Principale</b>\n\n"
+        f"👋 <b>Bet Stats Bot — Menu Principale</b>\n"
+        f"🕒 Ora italiana: <code>{now_it}</code>\n\n"
         "• ⚽ <b>Calcio</b>: 18 paesi, coppe, UEFA, FIFA + <i>Probabili Marcatori</i>\n"
         "• 🏀 <b>Basket</b>: NBA, Italia, Coppe Europee + <i>Giocatori (Punti/Rimbalzi/Stoppate)</i>\n"
         "• 🎾 <b>Tennis</b>: Grand Slam, ATP, WTA, Challenger\n\n"
@@ -152,14 +185,14 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if SYNC_STATUS["running"]:
-        txt = f"⏳ <b>Scaricamento già in corso</b> (avviato alle {SYNC_STATUS['started_at']}).\nAttendi il messaggio di completamento!"
+        txt = f"⏳ <b>Scaricamento già in corso</b> (avviato il {SYNC_STATUS['started_at']}).\nAttendi il messaggio di completamento!"
         if update.message:
             await update.message.reply_text(txt, parse_mode="HTML", reply_markup=main_menu_kb())
         else:
             await _safe_edit(update.callback_query, txt, reply_markup=main_menu_kb())
         return
 
-    wait_txt = "⏳ <b>Scaricamento dati in corso...</b>\nSto aggiornando calendario 7 giorni, Archivio Interno e Marcatori. Ti avviso appena ho finito!"
+    wait_txt = "⏳ <b>Scaricamento dati in corso...</b>\nSto aggiornando calendario 7 giorni, Archivio Interno e Giocatori. Ti avviso appena ho finito!"
     if update.message:
         msg = await update.message.reply_text(wait_txt, parse_mode="HTML")
         counts = await asyncio.to_thread(sync_all_data)
@@ -184,10 +217,11 @@ async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def _build_top_message() -> str:
     db = SessionLocal()
     try:
-        today_str = datetime.now(TZ).strftime("%Y-%m-%d")
-        matches = db.query(Match).filter_by(match_date=today_str, status="SCHEDULED").all()
+        today_iso = datetime.now(TZ).strftime("%Y-%m-%d")
+        today_it = format_date_it(today_iso)
+        matches = db.query(Match).filter_by(match_date=today_iso, status="SCHEDULED").all()
         if not matches:
-            return f"{_sync_banner()}📭 Nessuna partita in programma oggi nel database. Premi <b>🔄 Sync Dati</b> per aggiornare."
+            return f"{_sync_banner()}📭 Nessuna partita ancora da iniziare per oggi (<code>{today_it}</code>). Premi <b>🔄 Sync Dati</b> o esplora i prossimi giorni."
 
         scored = []
         for m in matches:
@@ -197,12 +231,13 @@ def _build_top_message() -> str:
         scored.sort(key=lambda x: x[0], reverse=True)
         top3 = scored[:3]
 
-        lines = [f"{_sync_banner()}🔥 <b>TOP 3 PARTITE DI OGGI ({today_str})</b>\n<i>Gli scarti statistici più netti (Motore Ibrido):</i>\n"]
+        lines = [f"{_sync_banner()}🔥 <b>TOP 3 PARTITE DI OGGI ({today_it})</b>\n<i>Gli scarti statistici più netti:</i>\n"]
         for idx, (_, m, res) in enumerate(top3, start=1):
+            _, t_it = format_kickoff_it(m.kickoff_utc, m.match_date)
             easy = res["picks"]["easy"]
             med = res["picks"]["medium"]
             lines.append(
-                f"<b>{idx}. {html.escape(m.home_team)} vs {html.escape(m.away_team)}</b> ({html.escape(m.league_name)})\n"
+                f"<b>{idx}. {html.escape(m.home_team)} vs {html.escape(m.away_team)}</b> (ore {t_it} - {html.escape(m.league_name)})\n"
                 f"   🟢 <code>{html.escape(easy['market'])}</code> ({easy['prob']*100:.0f}% | @{easy['odds']:.2f})\n"
                 f"   🟡 <code>{html.escape(med['market'])}</code> ({med['prob']*100:.0f}% | @{med['odds']:.2f})\n"
             )
@@ -224,7 +259,7 @@ def _build_roi_message() -> str:
     try:
         graded = db.query(Prediction).filter(Prediction.outcome.in_(["WON", "LOST"])).all()
         if not graded:
-            return "📊 <b>Tracker ROI</b>\n\nAncora nessun pronostico concluso e verificato. Apri le partite di oggi: domani alle 06:00 il bot calcolerà automaticamente vincite e ROI!"
+            return "📊 <b>Tracker ROI</b>\n\nAncora nessun pronostico concluso e verificato. Apri le partite di oggi: domani alle 06:00 (ora italiana) il bot calcolerà automaticamente vincite e ROI!"
 
         lines = ["📈 <b>RENDIMENTO STORICO DEL BOT (Paper Trading)</b>\n"]
         for tier, label in [("easy", "🟢 Facili"), ("medium", "🟡 Medie"), ("hard", "🔴 Difficili")]:
@@ -313,7 +348,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 else:
                     lines = [f"🧠 <b>ARCHIVIO INTERNO — {title} (Top 15 Squadre)</b>\n"]
                     for r in rows:
-                        extra = f" | O2.5: <code>{r.over_25_pct:.0f}%</code>" if sport == "football" else ""
+                        extra = f" | Corner: <code>{r.corners_for_avg:.1f}</code> | O2.5: <code>{r.over_25_pct:.0f}%</code>" if sport == "football" else ""
                         lines.append(
                             f"• <b>{html.escape(r.team_name)}</b> ({r.games_played}G: {r.wins}V-{r.draws}P-{r.losses}S) — "
                             f"Media <code>{r.gf_avg:.2f}</code>/<code>{r.ga_avg:.2f}</code> | <code>{r.recent_form}</code>{extra}"
@@ -350,7 +385,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     .all()
                 )
                 if not rows:
-                    txt = "🌐 <b>STATISTICHE ESTERNE</b>\n\nNessuna classifica esterna trovata (i dati principali sono comunque nell'Archivio Interno!)."
+                    txt = "🌐 <b>STATISTICHE ESTERNE</b>\n\nLe statistiche stagionali complete sono attive nell'Archivio Interno!"
                 else:
                     lines = ["🌐 <b>TOP ATTACCHI (Statistiche Esterne)</b>\n"]
                     for r in rows:
@@ -364,12 +399,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sub == "ext_sc":
                 rows = db.query(ExternalScorer).order_by(ExternalScorer.goals.desc()).limit(20).all()
                 if not rows:
-                    txt = "🌐 <b>CAPOCANNONIERI ESTERNI</b>\n\nAncora vuoti. Premi 🔄 Sync Dati (oppure aggiungi <code>FOOTBALL_DATA_KEY</code> gratis su Railway)."
+                    txt = "🌐 <b>CAPOCANNONIERI ESTERNI</b>\n\nAncora vuoti. Premi 🔄 Sync Dati."
                 else:
                     lines = ["🌐 <b>TOP CAPOCANNONIERI ESTERNI</b>\n"]
                     for idx, r in enumerate(rows, start=1):
                         lines.append(
-                            f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <code>{r.goals}</code>G / <code>{r.assists}</code>A"
+                            f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <code>{r.goals}</code> gol"
                         )
                     txt = "\n".join(lines)
                 await _safe_edit(q, txt, reply_markup=back_kb)
@@ -424,16 +459,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     cnt = db.query(Match).filter_by(sport="tennis", is_slam=True, match_date=d_str).count()
                 else:
                     cnt = db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str).count()
-                label = f"📅 {d.strftime('%a %d/%m')} ({cnt} gare)"
+                giorno_it = f"{GIORNI_IT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
+                label = f"📅 {giorno_it} ({cnt} gare)"
                 kb.append([InlineKeyboardButton(label, callback_data=f"dy|{sport}|{c_code}|{league_code}|{d_str}")])
             kb.append([InlineKeyboardButton("⬅️ Indietro", callback_data=f"ct|{sport}|{c_code}")])
-            await _safe_edit(q, "Seleziona il giorno (prossimi 7 giorni):", reply_markup=InlineKeyboardMarkup(kb))
+            await _safe_edit(q, "Seleziona il giorno (prossimi 7 giorni — ora italiana):", reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
 
     if action == "dy":
         sport, c_code, league_code, d_str = parts[1], parts[2], parts[3], parts[4]
+        d_it = format_date_it(d_str)
         db = SessionLocal()
         try:
             if league_code == "slam":
@@ -443,15 +480,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if not matches:
                 kb = [[InlineKeyboardButton("⬅️ Cambia Giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")]]
-                await _safe_edit(q, f"Nessuna partita in programma il <code>{d_str}</code>.", reply_markup=InlineKeyboardMarkup(kb))
+                await _safe_edit(q, f"Nessuna partita in programma per <code>{d_it}</code>.", reply_markup=InlineKeyboardMarkup(kb))
                 return
 
-            kb = [
-                [InlineKeyboardButton(f"{m.home_team} vs {m.away_team}", callback_data=f"mt|{m.id}|{c_code}")]
-                for m in matches[:25]
-            ]
+            kb = []
+            for m in matches[:25]:
+                _, t_it = format_kickoff_it(m.kickoff_utc, m.match_date)
+                btn_lbl = f"🕒 {t_it} | {m.home_team} vs {m.away_team}"
+                kb.append([InlineKeyboardButton(btn_lbl, callback_data=f"mt|{m.id}|{c_code}")])
             kb.append([InlineKeyboardButton("⬅️ Cambia Giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")])
-            await _safe_edit(q, f"📅 Partite del <b>{d_str}</b> — clicca per statistiche e 3 scommesse:", reply_markup=InlineKeyboardMarkup(kb))
+            await _safe_edit(q, f"📅 Partite di <b>{d_it}</b> (ora italiana) — clicca per statistiche e 3 scommesse:", reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
@@ -522,14 +560,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _safe_edit(q, txt, reply_markup=InlineKeyboardMarkup(kb))
 
 
-# --- JOB AUTOMATICI CON AVVISI DI INIZIO E FINE SCARICAMENTO ---
 async def job_daily_sync(context: ContextTypes.DEFAULT_TYPE):
     notify_msg = None
     if ADMIN_CHAT_ID:
         try:
+            now_it = datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
             notify_msg = await context.bot.send_message(
                 chat_id=int(ADMIN_CHAT_ID),
-                text="⏳ <b>Scaricamento dati in corso...</b>\nAttendi il messaggio di conferma prima di usare il bot.",
+                text=f"⏳ <b>Scaricamento dati in corso...</b> ({now_it})\nAttendi il messaggio di conferma prima di usare il bot.",
                 parse_mode="HTML",
             )
         except Exception as e:
@@ -560,7 +598,6 @@ async def job_morning_top(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app: Application):
-    """Registra il menu comandi nativo in basso a sinistra nella chat Telegram."""
     await app.bot.set_my_commands([
         BotCommand("start", "Menu principale (Sport e Campionati)"),
         BotCommand("top", "Top 3 partite migliori di oggi"),
