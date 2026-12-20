@@ -1,6 +1,6 @@
 from datetime import datetime
 from sqlalchemy import (
-    create_engine, Column, Integer, String, Float, Boolean, DateTime, Text, UniqueConstraint
+    create_engine, Column, Integer, String, Float, Boolean, DateTime, Text, UniqueConstraint, text
 )
 from sqlalchemy.orm import declarative_base, sessionmaker
 from config import DATABASE_URL
@@ -11,7 +11,6 @@ Base = declarative_base()
 
 
 class Match(Base):
-    """Calendario rolling 7 giorni (+ ieri per grading)."""
     __tablename__ = "matches"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -49,7 +48,6 @@ class Match(Base):
 
 
 class TeamStat(Base):
-    """Statistiche ESTERNE di squadra (scaricate da Football-Data / TheSportsDB / ESPN)."""
     __tablename__ = "team_stats"
     __table_args__ = (UniqueConstraint("sport", "league_code", "team_name", name="uix_team_stat"),)
 
@@ -68,7 +66,6 @@ class TeamStat(Base):
 
 
 class ExternalScorer(Base):
-    """Capocannonieri ESTERNI stagionali (da Football-Data.org)."""
     __tablename__ = "external_scorers"
     __table_args__ = (UniqueConstraint("league_code", "team_name", "player_name", name="uix_ext_scorer"),)
 
@@ -83,7 +80,7 @@ class ExternalScorer(Base):
 
 
 class MatchHistory(Base):
-    """ARCHIVIO PERMANENTE di tutte le partite concluse registrate dal bot (mai cancellato)."""
+    """Archivio Permanente con risultati finali, 1° tempo, corner e cartellini."""
     __tablename__ = "match_history"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
@@ -96,18 +93,26 @@ class MatchHistory(Base):
     away_team = Column(String(120), index=True)
     home_score = Column(Integer, nullable=False)
     away_score = Column(Integer, nullable=False)
+    ht_home_score = Column(Integer, nullable=True)
+    ht_away_score = Column(Integer, nullable=True)
+    home_corners = Column(Integer, nullable=True)
+    away_corners = Column(Integer, nullable=True)
+    home_yellow = Column(Integer, nullable=True)
+    away_yellow = Column(Integer, nullable=True)
+    home_red = Column(Integer, nullable=True)
+    away_red = Column(Integer, nullable=True)
     timeline_checked = Column(Boolean, default=False)
     recorded_at = Column(DateTime, default=datetime.utcnow)
 
 
 class InternalTeamStat(Base):
-    """Statistiche INTERNE di squadra calcolate automaticamente dall'Archivio Permanente del bot."""
+    """Statistiche Interne complete (Gol FT, 1°T, Corner, Cartellini, Espulsioni)."""
     __tablename__ = "internal_team_stats"
     __table_args__ = (UniqueConstraint("sport", "team_key", name="uix_int_team_stat"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     sport = Column(String(30), index=True)
-    team_key = Column(String(120), index=True)      # Nome normalizzato per matching preciso
+    team_key = Column(String(120), index=True)
     team_name = Column(String(120))
     league_name = Column(String(140), default="")
     games_played = Column(Integer, default=0)
@@ -120,14 +125,20 @@ class InternalTeamStat(Base):
     ga_avg = Column(Float, default=0.0)
     home_gf_avg = Column(Float, default=0.0)
     away_gf_avg = Column(Float, default=0.0)
-    over_25_pct = Column(Float, default=0.0)        # % partite Over 2.5 (calcio)
-    btts_pct = Column(Float, default=0.0)           # % Gol/Entrambe segnano (calcio)
-    recent_form = Column(String(10), default="")    # Ultime 5 registrate es. WWDLW
+    ht_gf_avg = Column(Float, default=0.60)
+    ht_ga_avg = Column(Float, default=0.55)
+    corners_for_avg = Column(Float, default=5.1)
+    corners_against_avg = Column(Float, default=4.9)
+    cards_for_avg = Column(Float, default=2.1)
+    cards_against_avg = Column(Float, default=2.1)
+    red_rate = Column(Float, default=0.14)
+    over_25_pct = Column(Float, default=0.0)
+    btts_pct = Column(Float, default=0.0)
+    recent_form = Column(String(10), default="")
     updated_at = Column(DateTime, default=datetime.utcnow)
 
 
 class InternalPlayerStat(Base):
-    """Statistiche INTERNE giocatori (gol/eventi registrati dal bot dai match conclusi)."""
     __tablename__ = "internal_player_stats"
     __table_args__ = (UniqueConstraint("sport", "team_key", "player_name", name="uix_int_player"),)
 
@@ -143,7 +154,6 @@ class InternalPlayerStat(Base):
 
 
 class PlayerCache(Base):
-    """Cache 24h delle rose giocatori scaricate da API esterne (TheSportsDB / ESPN)."""
     __tablename__ = "player_cache"
     __table_args__ = (UniqueConstraint("sport", "league_code", "team_id", name="uix_player_cache"),)
 
@@ -156,7 +166,6 @@ class PlayerCache(Base):
 
 
 class Prediction(Base):
-    """Storico pronostici generati dal bot per il calcolo del ROI."""
     __tablename__ = "predictions"
     __table_args__ = (UniqueConstraint("match_id", "tier", name="uix_match_tier"),)
 
@@ -164,8 +173,8 @@ class Prediction(Base):
     match_id = Column(Integer, index=True, nullable=False)
     sport = Column(String(30), index=True)
     tier = Column(String(20))
-    market = Column(String(100))
-    selection_code = Column(String(50))
+    market = Column(String(120))
+    selection_code = Column(String(60))
     probability = Column(Float)
     odds = Column(Float)
     is_value = Column(Boolean, default=False)
@@ -177,3 +186,27 @@ class Prediction(Base):
 
 def init_db():
     Base.metadata.create_all(bind=engine)
+    # Auto-migrazione sicura delle nuove colonne su PostgreSQL / SQLite
+    migrations = [
+        ("match_history", "ht_home_score", "INTEGER"),
+        ("match_history", "ht_away_score", "INTEGER"),
+        ("match_history", "home_corners", "INTEGER"),
+        ("match_history", "away_corners", "INTEGER"),
+        ("match_history", "home_yellow", "INTEGER"),
+        ("match_history", "away_yellow", "INTEGER"),
+        ("match_history", "home_red", "INTEGER"),
+        ("match_history", "away_red", "INTEGER"),
+        ("internal_team_stats", "ht_gf_avg", "FLOAT DEFAULT 0.60"),
+        ("internal_team_stats", "ht_ga_avg", "FLOAT DEFAULT 0.55"),
+        ("internal_team_stats", "corners_for_avg", "FLOAT DEFAULT 5.1"),
+        ("internal_team_stats", "corners_against_avg", "FLOAT DEFAULT 4.9"),
+        ("internal_team_stats", "cards_for_avg", "FLOAT DEFAULT 2.1"),
+        ("internal_team_stats", "cards_against_avg", "FLOAT DEFAULT 2.1"),
+        ("internal_team_stats", "red_rate", "FLOAT DEFAULT 0.14"),
+    ]
+    for tbl, col, col_type in migrations:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {col_type}"))
+        except Exception:
+            pass
