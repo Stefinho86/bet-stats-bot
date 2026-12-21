@@ -12,7 +12,7 @@ from database import (
     init_db, SessionLocal, Match, TeamStat, ExternalScorer,
     MatchHistory, InternalTeamStat, InternalPlayerStat, Prediction
 )
-from fetchers import sync_all_data, run_diagnostics, SYNC_STATUS
+from fetchers import sync_all_data, run_diagnostics, SYNC_STATUS, apply_upcoming
 from engine import (
     analyze_match, analyze_football_scorers, analyze_basketball_players,
     format_match_stats_comparison, format_form_it
@@ -99,11 +99,12 @@ def format_match_card(match: Match, analysis: dict) -> str:
         q_lbl = "Quota bookmaker" if p.get("real_q") else "Quota stimata"
         badge = f"\n   🔥 <b>OCCASIONE VALUE BET (+{p['ev']*100:.0f}% vantaggio sulla quota!)</b>" if p["is_value"] else ""
         desc_line = f"\n   💡 <i>Cosa significa: {html.escape(p['desc'])}</i>" if p.get("desc") else ""
+        why_line = f"\n   🧠 <i>Perché: {html.escape(p.get('why') or '')}</i>" if p.get("why") else ""
         lines.append(
             f"\n{title}\n"
             f"   👉 <b>{html.escape(p['market'])}</b>\n"
             f"   📈 Probabilità stimata: <b>{p['prob']*100:.0f}%</b> | {q_lbl}: <code>{p['odds']:.2f}</code>"
-            f"{desc_line}{badge}"
+            f"{desc_line}{why_line}{badge}"
         )
 
     return "\n".join(lines)
@@ -216,7 +217,7 @@ def _build_top_message() -> str:
     try:
         today_iso = datetime.now(TZ).strftime("%Y-%m-%d")
         today_it = format_date_it(today_iso)
-        matches = db.query(Match).filter_by(match_date=today_iso, status="SCHEDULED").all()
+        matches = apply_upcoming(db.query(Match).filter_by(match_date=today_iso)).all()
         if not matches:
             return f"{_sync_banner()}📭 Nessuna partita ancora da iniziare per oggi (<code>{today_it}</code>). Esplora le gare di domani dal menu sport!"
 
@@ -236,6 +237,7 @@ def _build_top_message() -> str:
             lines.append(
                 f"<b>{idx}. {html.escape(m.home_team)} vs {html.escape(m.away_team)}</b> (ore {t_it} — {html.escape(m.league_name)})\n"
                 f"   🟢 Prudente: <b>{html.escape(easy['market'])}</b> ({easy['prob']*100:.0f}% | Quota {easy['odds']:.2f})\n"
+                f"   <i>{html.escape((easy.get('why') or '')[:240])}</i>\n"
                 f"   🟡 Media: <b>{html.escape(med['market'])}</b> ({med['prob']*100:.0f}% | Quota {med['odds']:.2f})\n"
             )
         return "\n".join(lines)
@@ -415,13 +417,20 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 d = today + timedelta(days=i)
                 d_str = d.strftime("%Y-%m-%d")
                 if league_code == "slam":
-                    cnt = db.query(Match).filter_by(sport="tennis", is_slam=True, match_date=d_str).count()
+                    cnt = apply_upcoming(db.query(Match).filter_by(sport="tennis", is_slam=True, match_date=d_str)).count()
                 else:
-                    cnt = db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str).count()
+                    cnt = apply_upcoming(db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str)).count()
                 giorno_it = f"{GIORNI_IT[d.weekday()]} {d.strftime('%d/%m/%Y')}"
                 kb.append([InlineKeyboardButton(f"📅 {giorno_it} ({cnt} partite)", callback_data=f"dy|{sport}|{c_code}|{league_code}|{d_str}")])
             kb.append([InlineKeyboardButton("⬅️ Indietro", callback_data=f"ct|{sport}|{c_code}")])
-            await _safe_edit(q, "Seleziona il giorno (prossimi 7 giorni — ora italiana):", reply_markup=InlineKeyboardMarkup(kb))
+            note = ""
+            if sport == "tennis" and league_code in ("atp", "slam"):
+                note = "\n\nSe i conteggi sono 0, ATP e Slam sono in pausa. I match veri sono in <b>Challenger</b> (include ITF e UTR) e nel tabellone <b>WTA</b>."
+            elif sport == "tennis" and league_code == "challenger":
+                note = "\n\nQui entrano Challenger, ITF e UTR maschili: a fine dicembre è il circuito che gioca davvero."
+            elif sport == "tennis" and league_code == "wta":
+                note = "\n\nQui entrano WTA e i tabelloni ITF/UTR femminili."
+            await _safe_edit(q, "Seleziona il giorno (da oggi, ora italiana, 7 giorni). Il giorno passato sparisce da solo. Una partita sparisce appena è iniziata." + note, reply_markup=InlineKeyboardMarkup(kb))
         finally:
             db.close()
         return
@@ -432,9 +441,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         db = SessionLocal()
         try:
             if league_code == "slam":
-                matches = db.query(Match).filter_by(sport="tennis", is_slam=True, match_date=d_str).order_by(Match.kickoff_utc.asc()).all()
+                matches = apply_upcoming(db.query(Match).filter_by(sport="tennis", is_slam=True, match_date=d_str)).order_by(Match.kickoff_utc.asc()).all()
             else:
-                matches = db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str).order_by(Match.kickoff_utc.asc()).all()
+                matches = apply_upcoming(db.query(Match).filter_by(sport=sport, league_code=league_code, match_date=d_str)).order_by(Match.kickoff_utc.asc()).all()
 
             if not matches:
                 kb = [[InlineKeyboardButton("⬅️ Scegli un altro giorno", callback_data=f"lg|{sport}|{c_code}|{league_code}")]]
@@ -459,6 +468,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             m = db.query(Match).filter_by(id=match_id).first()
             if not m:
                 await _safe_edit(q, "Partita non più disponibile.", reply_markup=main_menu_kb())
+                return
+            now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+            if m.kickoff_utc and m.kickoff_utc <= now_naive:
+                await _safe_edit(q, "Questa partita è già iniziata e non è più tra gli eventi.", reply_markup=main_menu_kb())
                 return
             analysis = analyze_match(db, m, save_predictions=True)
             card = format_match_card(m, analysis)
