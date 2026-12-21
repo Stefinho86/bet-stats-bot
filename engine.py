@@ -5,6 +5,10 @@ from database import Match, TeamStat, InternalTeamStat, Prediction
 from fetchers import normalize_team_key, teams_match, is_goalkeeper, get_football_team_scorers, get_basketball_team_players
 
 
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
 def _poisson(k: int, lam: float) -> float:
     if lam <= 0:
         return 1.0 if k == 0 else 0.0
@@ -297,7 +301,14 @@ def analyze_football(db, match: Match) -> dict:
     ]
 
     odds_dict = json.loads(match.odds_json or "{}")
+    base_why = (
+        f"Incrocio Poisson: {H} atteso {lam_h:.2f} gol (media fatti {P['h_gf']:.2f}, subiti {P['h_ga']:.2f}) "
+        f"contro {A} atteso {lam_a:.2f} (fatti {P['a_gf']:.2f}, subiti {P['a_ga']:.2f}). "
+        f"Forma: {format_form_it(P['h_form'])} vs {format_form_it(P['a_form'])}."
+    )
     for c in candidates:
+        why = f"{base_why} {c.get('desc', '')} Il modello assegna a questa riga il {c['prob']*100:.0f}% delle scoreline."
+        c["why"] = why[:420]
         c["odds"], c["is_value"], c["ev"], c["real_q"] = _check_value(c["prob"], odds_dict, c["keys"])
 
     picks = _pick_diverse_three_tiers(candidates, match_seed=match.id or 0)
@@ -383,8 +394,8 @@ def analyze_football_scorers(db, match: Match) -> str:
 
 def analyze_basketball(db, match: Match) -> dict:
     is_nba = match.league_code == "nba"
-    def_pts = 113.5 if is_nba else 81.5
-    std_dev = 11.5 if is_nba else 9.5
+    def_pts = 113.5 if is_nba else 82.0
+    sigma_m, sigma_t = (11.6, 13.8) if is_nba else (9.4, 11.0)
 
     h_ext = _find_ext_stat(db, "basketball", match.league_code, match.home_team)
     a_ext = _find_ext_stat(db, "basketball", match.league_code, match.away_team)
@@ -394,38 +405,77 @@ def analyze_basketball(db, match: Match) -> dict:
     h_pf, h_pa, h_form, _ = _blend_stats(h_ext, h_int, def_pts, def_pts, is_home=True)
     a_pf, a_pa, a_form, _ = _blend_stats(a_ext, a_int, def_pts - 1.5, def_pts, is_home=False)
 
-    proj_h = ((h_pf + a_pa) / 2.0) + 2.8 - (3.5 if match.home_b2b else 0.0)
-    proj_a = ((a_pf + h_pa) / 2.0) - (3.5 if match.away_b2b else 0.0)
-    diff = proj_h - proj_a
-    proj_total = proj_h + proj_a
-
-    p_home = 1.0 / (1.0 + math.exp(-diff / (std_dev * 0.58)))
+    exp_h = ((h_pf + a_pa) / 2.0) + (1.6 if is_nba else 2.2)
+    exp_a = ((a_pf + h_pa) / 2.0) - (0.4 if is_nba else 0.8)
+    if match.home_b2b:
+        exp_h -= 3.1
+        exp_a += 0.6
+    if match.away_b2b:
+        exp_a -= 3.1
+        exp_h += 0.6
+    margin = exp_h - exp_a
+    total = exp_h + exp_a
+    p_home = 1.0 - _norm_cdf((0.5 - margin) / sigma_m)
     p_away = 1.0 - p_home
-    fav_team = match.home_team if p_home >= p_away else match.away_team
-    dog_team = match.away_team if p_home >= p_away else match.home_team
-    abs_diff = abs(diff)
 
-    line_total = round(proj_total) - 0.5
-    line_safe_o = round(proj_total - 8.5) + 0.5
-    line_tight_o = round(proj_total + 5.5) + 0.5
-    h_team_line = round(proj_h - 3.5) + 0.5
-    hcp_main = round(max(2.5, abs_diff)) - 0.5
-    hcp_safe_dog = round(hcp_main + 6.5) - 0.5
-    hcp_big = hcp_main + 5.0
+    def spread(line: float) -> float:
+        return 1.0 - _norm_cdf((line + 0.5 - margin) / sigma_m)
 
+    def over(line: float) -> float:
+        return 1.0 - _norm_cdf((line + 0.5 - total) / sigma_t)
+
+    line_total = math.floor(total) + 0.5
+    fav_home = margin >= 0
+    fav = match.home_team if fav_home else match.away_team
+    dog = match.away_team if fav_home else match.home_team
+    p_fav_35 = spread(3.5) if fav_home else 1.0 - spread(-3.5)
+    p_fav_65 = spread(6.5) if fav_home else 1.0 - spread(-6.5)
+    p_fav_95 = spread(9.5) if fav_home else 1.0 - spread(-9.5)
+    p_dog_65 = 1.0 - p_fav_65
+    p_over = over(line_total - 0.5)
+    p_under = 1.0 - p_over
+    p_over_hi = over(line_total + 7.5)
+
+    b2b_bits = []
+    if match.home_b2b:
+        b2b_bits.append(f"{match.home_team} è in back-to-back (−3.1 punti)")
+    if match.away_b2b:
+        b2b_bits.append(f"{match.away_team} è in back-to-back (−3.1 punti)")
+    b2b_txt = (" " + ". ".join(b2b_bits) + ".") if b2b_bits else ""
+    base = (
+        f"Proiezione {exp_h:.1f}-{exp_a:.1f} (margine {margin:+.1f}, totale {total:.1f}, sigma margine {sigma_m}). "
+        f"{match.home_team} {h_pf:.1f} fatti / {h_pa:.1f} subiti, {match.away_team} {a_pf:.1f} / {a_pa:.1f}. "
+        f"Forma: {format_form_it(h_form)} vs {format_form_it(a_form)}.{b2b_txt}"
+    )
+
+    def cover_code(side: str, line: float) -> str:
+        return f"BASK_COVER_{side}_{line}"
+
+    fav_side = "H" if fav_home else "A"
+    dog_side = "A" if fav_home else "H"
     odds_dict = json.loads(match.odds_json or "{}")
     candidates = [
-        {"market": f"Testa a Testa: Vince {match.home_team}", "desc": f"Vince {match.home_team} (inclusi eventuali supplementari).", "code": "HOME_WIN", "prob": p_home, "family": "ml", "keys": [f"h2h_{match.home_team}"]},
-        {"market": f"Testa a Testa: Vince {match.away_team}", "desc": f"Vince {match.away_team} (inclusi eventuali supplementari).", "code": "AWAY_WIN", "prob": p_away, "family": "ml", "keys": [f"h2h_{match.away_team}"]},
-        {"market": f"Handicap +{hcp_safe_dog} {dog_team}", "desc": f"{dog_team} vince oppure perde con massimo {int(hcp_safe_dog)} punti di scarto.", "code": "BASK_DOG_SAFE", "prob": 0.77, "family": "hcp_safe", "spec_bonus": 0.02, "keys": []},
-        {"market": f"Handicap -{hcp_main} {fav_team}", "desc": f"{fav_team} vince con almeno {int(hcp_main)+1} punti di vantaggio.", "code": "BASK_HCP_MAIN", "prob": 0.56, "family": "hcp", "spec_bonus": 0.03, "keys": []},
-        {"market": f"Handicap -{hcp_big} {fav_team}", "desc": f"Vittoria larga: {fav_team} vince di almeno {int(hcp_big)+1} punti.", "code": "BASK_HCP_BIG", "prob": 0.33, "family": "hcp_big", "spec_bonus": 0.03, "keys": []},
-        {"market": f"Over {line_safe_o} Punti Totali", "desc": f"Le due squadre segnano almeno {int(line_safe_o)+1} punti complessivi.", "code": f"BASK_OVER_{line_safe_o}", "prob": 0.78, "family": "tot", "keys": []},
-        {"market": f"Over {line_total} Punti Totali", "desc": f"Punteggio totale della gara di almeno {int(line_total)+1} punti.", "code": f"BASK_OVER_{line_total}", "prob": 0.57, "family": "tot", "spec_bonus": 0.02, "keys": []},
-        {"market": f"Over {line_tight_o} Punti Totali", "desc": f"Partita ad altissimo ritmo: almeno {int(line_tight_o)+1} punti in due.", "code": f"BASK_OVER_{line_tight_o}", "prob": 0.35, "family": "tot_hi", "keys": []},
-        {"market": f"Over {h_team_line} Punti {match.home_team}", "desc": f"{match.home_team} realizza almeno {int(h_team_line)+1} punti.", "code": "BASK_H_TT", "prob": 0.63, "family": "team_tot", "spec_bonus": 0.03, "keys": []},
+        {"market": f"Vince {match.home_team}", "desc": f"Vince {match.home_team}, supplementari inclusi.", "code": "HOME_WIN", "prob": p_home, "family": "ml", "keys": [f"h2h_{match.home_team}"],
+         "why": f"{base} La normale sul margine dà a {match.home_team} il {p_home*100:.0f}%, non la differenza grezza di classifica."},
+        {"market": f"Vince {match.away_team}", "desc": f"Vince {match.away_team}, supplementari inclusi.", "code": "AWAY_WIN", "prob": p_away, "family": "ml", "keys": [f"h2h_{match.away_team}"],
+         "why": f"{base} {match.away_team} ribalta il margine nel {p_away*100:.0f}%. Campo e back-to-back sono già dentro i punti attesi."},
+        {"market": f"{fav} -3.5", "desc": f"{fav} vince di almeno 4 punti.", "code": cover_code(fav_side, 3.5), "prob": p_fav_35, "family": "spread", "keys": [],
+         "why": f"{base} −3.5 chiede un margine vero sopra 3.5. Con atteso {abs(margin):.1f} la probabilità è {p_fav_35*100:.0f}%."},
+        {"market": f"{fav} -6.5", "desc": f"{fav} vince di almeno 7 punti.", "code": cover_code(fav_side, 6.5), "prob": p_fav_65, "family": "spread6", "keys": [],
+         "why": f"{base} −6.5 è più lontano dal margine atteso {abs(margin):.1f}: esce nel {p_fav_65*100:.0f}% della campana."},
+        {"market": f"{dog} +6.5", "desc": f"{dog} vince oppure perde con massimo 6 punti.", "code": f"BASK_PLUS_{dog_side}_6.5", "prob": p_dog_65, "family": "dog", "keys": [],
+         "why": f"{base} {dog} +6.5 è il complemento della riga secca sul favorito: {p_dog_65*100:.0f}%."},
+        {"market": f"Over {line_total} punti", "desc": f"Le due squadre arrivano almeno a {int(line_total)+1} punti.", "code": f"BASK_OVER_{line_total}", "prob": p_over, "family": "tot", "keys": [],
+         "why": f"{base} La riga {line_total} è il totale proiettato. Over sta sopra nel {p_over*100:.0f}% (sigma totale {sigma_t})."},
+        {"market": f"Under {line_total} punti", "desc": f"Il totale resta sotto {line_total} punti.", "code": f"BASK_UNDER_{line_total}", "prob": p_under, "family": "tot", "keys": [],
+         "why": f"{base} Under {line_total} è l'altro lato della stessa campana: {p_under*100:.0f}%."},
+        {"market": f"Over {line_total + 8} punti", "desc": f"Totale alto, almeno {int(line_total + 8)+1} punti.", "code": f"BASK_OVER_{line_total + 8}", "prob": p_over_hi, "family": "tot_hi", "keys": [],
+         "why": f"{base} Otto punti sopra la proiezione è la coda alta: {p_over_hi*100:.0f}%, non il totale medio."},
+        {"market": f"{fav} -9.5", "desc": f"{fav} vince di almeno 10 punti.", "code": cover_code(fav_side, 9.5), "prob": p_fav_95, "family": "spread9", "keys": [],
+         "why": f"{base} −9.5 chiede una fuga. Con margine atteso {abs(margin):.1f} la coda vale {p_fav_95*100:.0f}%."},
     ]
     for c in candidates:
+        c["why"] = c["why"][:420]
         c["odds"], c["is_value"], c["ev"], c["real_q"] = _check_value(c["prob"], odds_dict, c["keys"])
 
     picks = _pick_diverse_three_tiers(candidates, match_seed=match.id or 0)
@@ -434,14 +484,14 @@ def analyze_basketball(db, match: Match) -> dict:
         b2b_notes.append(f"⚠️ <b>Stanchezza:</b> {html.escape(match.home_team)} ha giocato anche ieri (Back-to-Back)")
     if match.away_b2b:
         b2b_notes.append(f"⚠️ <b>Stanchezza:</b> {html.escape(match.away_team)} ha giocato anche ieri (Back-to-Back)")
-    b2b_txt = ("\n• " + "\n• ".join(b2b_notes)) if b2b_notes else ""
-
+    b2b_line = ("\n• " + "\n• ".join(b2b_notes)) if b2b_notes else ""
     summary = (
         "📊 <b>QUADRO STATISTICO BASKET</b>\n"
-        f"• <b>Punteggio Stimato:</b> {html.escape(match.home_team)} <code>{proj_h:.0f}</code> — <code>{proj_a:.0f}</code> {html.escape(match.away_team)} (Totale: <code>{proj_total:.0f}</code> pt)\n"
-        f"• <b>{html.escape(match.home_team)}:</b> segna <code>{h_pf:.1f}</code> pt e ne concede <code>{h_pa:.1f}</code> a gara\n"
-        f"• <b>{html.escape(match.away_team)}:</b> segna <code>{a_pf:.1f}</code> pt e ne concede <code>{a_pa:.1f}</code> a gara\n"
-        f"• <b>Ultime 5 gare:</b> Casa {format_form_it(h_form)} | Ospite {format_form_it(a_form)}{b2b_txt}"
+        f"• <b>Punteggio stimato:</b> {html.escape(match.home_team)} <code>{exp_h:.0f}</code> — <code>{exp_a:.0f}</code> {html.escape(match.away_team)} (Totale: <code>{total:.0f}</code>)\n"
+        f"• <b>Margine atteso:</b> <code>{margin:+.1f}</code> | probabilità vittoria casa <code>{p_home*100:.0f}%</code>\n"
+        f"• <b>{html.escape(match.home_team)}:</b> <code>{h_pf:.1f}</code> fatti / <code>{h_pa:.1f}</code> subiti\n"
+        f"• <b>{html.escape(match.away_team)}:</b> <code>{a_pf:.1f}</code> fatti / <code>{a_pa:.1f}</code> subiti\n"
+        f"• <b>Ultime 5:</b> Casa {format_form_it(h_form)} | Ospite {format_form_it(a_form)}{b2b_line}"
     )
     return {"picks": picks, "summary": summary, "edge_score": abs(p_home - 0.5)}
 
@@ -510,52 +560,138 @@ def analyze_basketball_players(db, match: Match) -> str:
     return "\n".join(lines)
 
 
+def _wl_note(pair) -> tuple[float, int, str]:
+    if not isinstance(pair, list) or len(pair) < 2:
+        return 0.5, 0, "n.d."
+    w, l = int(pair[0]), int(pair[1])
+    n = w + l
+    if n <= 0:
+        return 0.5, 0, "n.d."
+    return w / n, n, f"{w}-{l}"
+
+
+def _blend_wl(season, career) -> tuple[float, int, str]:
+    sw, sn, st = _wl_note(season)
+    cw, cn, ct = _wl_note(career)
+    if sn == 0 and cn == 0:
+        return 0.5, 0, "n.d."
+    if cn == 0:
+        return sw, sn, f"stagione {st}"
+    if sn == 0:
+        return cw, cn, f"carriera {ct}"
+    wr = (sn / (sn + 10.0)) * sw + (10.0 / (sn + 10.0)) * cw
+    return wr, sn + cn, f"stagione {st}, carriera {ct}"
+
+
+def _set_win_from_match(p_match: float) -> float:
+    lo, hi = 0.01, 0.99
+    for _ in range(24):
+        mid = (lo + hi) / 2.0
+        bo3 = mid * mid * (3.0 - 2.0 * mid)
+        if bo3 < p_match:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def _surf_key_engine(surface: str) -> str:
+    s = (surface or "").lower()
+    if "grass" in s or "erba" in s:
+        return "grass"
+    if "clay" in s or "terra" in s:
+        return "clay"
+    if "indoor" in s or "sintet" in s:
+        return "indoor"
+    return "hard"
+
+
 def analyze_tennis(db, match: Match) -> dict:
-    r1 = match.home_rank or 70
-    r2 = match.away_rank or 80
-    p1_int = _find_int_stat(db, "tennis", match.home_team)
-    p2_int = _find_int_stat(db, "tennis", match.away_team)
+    surf = _surf_key_engine(match.surface or "Hard")
+    surf_it = {"clay": "terra", "grass": "erba", "indoor": "indoor", "hard": "cemento"}.get(surf, "cemento")
+    blob = {}
+    try:
+        blob = json.loads(match.leaders_json or "{}")
+    except Exception:
+        blob = {}
+    home = blob.get("home") if isinstance(blob.get("home"), dict) else {}
+    away = blob.get("away") if isinstance(blob.get("away"), dict) else {}
+    h_season = (home.get("season") or {}) if isinstance(home.get("season"), dict) else {}
+    a_season = (away.get("season") or {}) if isinstance(away.get("season"), dict) else {}
+    h_career = (home.get("career") or {}) if isinstance(home.get("career"), dict) else {}
+    a_career = (away.get("career") or {}) if isinstance(away.get("career"), dict) else {}
 
-    odds_dict = json.loads(match.odds_json or "{}")
-    q1 = odds_dict.get(f"h2h_{match.home_team}")
-    q2 = odds_dict.get(f"h2h_{match.away_team}")
-    if q1 and q2 and q1 > 1.01 and q2 > 1.01:
-        inv1, inv2 = 1.0 / q1, 1.0 / q2
-        p1 = inv1 / (inv1 + inv2)
+    h_surf = _blend_wl(h_season.get(surf), h_career.get(surf))
+    a_surf = _blend_wl(a_season.get(surf), a_career.get(surf))
+    h_all = _blend_wl(h_season.get("total"), h_career.get("total"))
+    a_all = _blend_wl(a_season.get("total"), a_career.get("total"))
+    use_surf = (h_surf[1] + a_surf[1]) >= 6
+    rh = 0.72 * h_surf[0] + 0.28 * h_all[0] if use_surf else h_all[0]
+    ra = 0.72 * a_surf[0] + 0.28 * a_all[0] if use_surf else a_all[0]
+    nh, na = h_surf[1] + h_all[1], a_surf[1] + a_all[1]
+    shrunk_h = (rh * nh + 0.5 * 8.0) / (nh + 8.0)
+    shrunk_a = (ra * na + 0.5 * 8.0) / (na + 8.0)
+    p1 = shrunk_h / max(0.01, shrunk_h + shrunk_a)
+    sample = (h_surf[1] + a_surf[1] + h_all[1] + a_all[1]) / 2.0
+    conf = 1.0 - math.exp(-sample / 28.0)
+    conf = min(0.92, max(0.25, conf))
+    has_data = sample > 0
+    if not has_data:
+        p1 = 0.5
+        conf = 0.0
     else:
-        rank_diff = math.log(max(r2, 1) + 1) - math.log(max(r1, 1) + 1)
-        wr1 = (p1_int.wins / p1_int.games_played) if (p1_int and p1_int.games_played > 0) else 0.5
-        wr2 = (p2_int.wins / p2_int.games_played) if (p2_int and p2_int.games_played > 0) else 0.5
-        p1 = 1.0 / (1.0 + math.exp(-(rank_diff * 1.15 + (wr1 - wr2) * 1.2)))
+        p1 = 0.5 + (p1 - 0.5) * conf
+    p1 = min(0.92, max(0.08, p1))
     p2 = 1.0 - p1
-
+    ps = _set_win_from_match(p1)
+    qs = _set_win_from_match(p2)
+    p_straight_h = ps * ps
+    p_straight_a = qs * qs
+    p_three = max(0.04, 1.0 - p_straight_h - p_straight_a)
     fav_name = match.home_team if p1 >= p2 else match.away_team
     dog_name = match.away_team if p1 >= p2 else match.home_team
-    fav_code = "HOME_WIN" if p1 >= p2 else "AWAY_WIN"
-    dog_code = "AWAY_WIN" if p1 >= p2 else "HOME_WIN"
-    fav_20_code = "TENNIS_2_0_HOME" if p1 >= p2 else "TENNIS_2_0_AWAY"
     fav_p = max(p1, p2)
-    balance = 1.0 - abs(p1 - p2)
-    surf_it = {"Hard": "Cemento", "Clay": "Terra Battuta", "Grass": "Erba"}.get(match.surface or "Hard", match.surface or "Cemento")
+    p_straight_fav = p_straight_h if p1 >= p2 else p_straight_a
+    dog_set_code = "TENNIS_SET_AWAY" if p1 >= p2 else "TENNIS_SET_HOME"
+    fav_20 = "TENNIS_2_0_HOME" if p1 >= p2 else "TENNIS_2_0_AWAY"
 
+    if has_data:
+        cross = (
+            f"Su {surf_it}, {match.home_team} {h_surf[2]} contro {match.away_team} {a_surf[2]}. "
+            f"Totale: {match.home_team} {h_all[2]}, {match.away_team} {a_all[2]}."
+        )
+    else:
+        cross = "Non ci sono ancora vittorie/sconfitte sulla superficie: la stima resta 50-50 e non inventa un favorito."
+    base = (
+        f"{cross} Bradley-Terry con prior (fiducia {conf*100:.0f}%) dà {match.home_team} al {p1*100:.0f}% "
+        f"e {match.away_team} al {p2*100:.0f}%."
+    )
+    odds_dict = json.loads(match.odds_json or "{}")
     candidates = [
-        {"market": f"Vince {fav_name}", "desc": f"{fav_name} vince l'incontro.", "code": fav_code, "prob": fav_p, "family": "ml", "keys": [f"h2h_{fav_name}"]},
-        {"market": f"{fav_name} Vince almeno 1 Set", "desc": f"Basta che {fav_name} vinca un solo set nell'incontro.", "code": fav_code, "prob": min(0.89, fav_p + 0.15), "family": "set_safe", "keys": []},
-        {"market": "Over 20.5 Game Totali", "desc": "Match combattuto con almeno 21 game complessivi (es. 6-4 6-4 fa 20, 7-5 6-4 fa 22).", "code": "TENNIS_O205", "prob": min(0.80, 0.50 + balance * 0.28), "family": "games", "spec_bonus": 0.02, "keys": []},
-        {"market": "Over 22.5 Game Totali", "desc": "Incontro lungo da almeno 23 game totali (tie-break o 3° set molto probabile).", "code": "TENNIS_O225", "prob": min(0.68, 0.36 + balance * 0.28), "family": "games", "spec_bonus": 0.03, "keys": []},
-        {"market": "Over 2.5 Set (Si va al 3° Set)", "desc": "Entrambi vincono un set a testa e si decide al terzo set.", "code": "TENNIS_3_SETS", "prob": min(0.46, 0.22 + balance * 0.22), "family": "sets_tot", "spec_bonus": 0.04, "keys": []},
-        {"market": f"Risultato Esatto Set 2-0 {fav_name}", "desc": f"{fav_name} chiude la pratica vincendo due set a zero.", "code": fav_20_code, "prob": round(min(0.66, fav_p * 0.68), 3), "family": "cs", "spec_bonus": 0.03, "keys": []},
-        {"market": f"Sorpresa: Vince {dog_name}", "desc": f"Vittoria a sorpresa dello sfavorito {dog_name}.", "code": dog_code, "prob": min(p1, p2), "family": "ml_dog", "keys": [f"h2h_{dog_name}"]},
+        {"market": f"Vince {match.home_team}", "desc": f"{match.home_team} vince l'incontro.", "code": "HOME_WIN", "prob": p1, "family": "ml", "keys": [f"h2h_{match.home_team}"],
+         "why": f"{base} Non è il ranking di bacheca: è il rapporto dei rendimenti sulla superficie di oggi, ritirato verso il 50% se i match sono pochi."},
+        {"market": f"Vince {match.away_team}", "desc": f"{match.away_team} vince l'incontro.", "code": "AWAY_WIN", "prob": p2, "family": "ml", "keys": [f"h2h_{match.away_team}"],
+         "why": f"{base} {match.away_team} è davanti solo se il suo tasso sulla superficie regge il confronto, non per il nome in tabellone."},
+        {"market": f"{fav_name} vince 2-0", "desc": f"{fav_name} chiude in due set.", "code": fav_20, "prob": p_straight_fav, "family": "sets", "keys": [],
+         "why": f"{base} Dal {fav_p*100:.0f}% di vittoria match si ricava il 2-0: {p_straight_fav*100:.0f}%. È più basso della vittoria secca, come deve essere."},
+        {"market": "Si va al terzo set", "desc": "Nessuno chiude 2-0: si decide al terzo.", "code": "TENNIS_3_SETS", "prob": p_three, "family": "sets3", "keys": [],
+         "why": f"{base} La partita va al terzo nel {p_three*100:.0f}% (né 2-0 né 0-2). Sale quando i due rendimenti sono vicini."},
+        {"market": f"{dog_name} vince almeno un set", "desc": f"{dog_name} evita il cappotto.", "code": dog_set_code, "prob": 1.0 - p_straight_fav, "family": "setdog", "keys": [],
+         "why": f"{base} {dog_name} evita il 2-0 avversario nel {(1.0 - p_straight_fav)*100:.0f}%."},
+        {"market": f"Vince {fav_name}", "desc": f"Lato più forte dopo l'incrocio superficie + complessivo.", "code": "HOME_WIN" if p1 >= p2 else "AWAY_WIN", "prob": fav_p, "family": "mlfav", "keys": [f"h2h_{fav_name}"],
+         "why": f"{base} Moneyline del lato più forte. Quota equa coerente con {fav_p*100:.0f}%, non con un sentimento."},
     ]
     for c in candidates:
+        c["why"] = c["why"][:420]
         c["odds"], c["is_value"], c["ev"], c["real_q"] = _check_value(c["prob"], odds_dict, c["keys"])
-
     picks = _pick_diverse_three_tiers(candidates, match_seed=match.id or 0)
     slam_tag = " 🏆 <b>TORNEO DEL GRANDE SLAM</b>" if match.is_slam else ""
     summary = (
         "📊 <b>QUADRO STATISTICO TENNIS</b>\n"
         f"• <b>Superficie:</b> <code>{surf_it}</code>{slam_tag}\n"
-        f"• <b>Favorito statistico:</b> <b>{html.escape(fav_name)}</b> (Probabilità vittoria: <code>{fav_p*100:.0f}%</code>)"
+        f"• <b>{html.escape(match.home_team)}:</b> {html.escape(h_surf[2])} su questa superficie, totale {html.escape(h_all[2])}\n"
+        f"• <b>{html.escape(match.away_team)}:</b> {html.escape(a_surf[2])} su questa superficie, totale {html.escape(a_all[2])}\n"
+        f"• <b>Modello:</b> {html.escape(match.home_team)} <code>{p1*100:.0f}%</code> — <code>{p2*100:.0f}%</code> {html.escape(match.away_team)} (fiducia campione <code>{conf*100:.0f}%</code>)"
     )
     return {"picks": picks, "summary": summary, "edge_score": abs(p1 - 0.5)}
 
