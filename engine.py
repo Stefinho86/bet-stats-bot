@@ -2,7 +2,10 @@ import html
 import json
 import math
 from database import Match, TeamStat, InternalTeamStat, Prediction
-from fetchers import normalize_team_key, teams_match, is_goalkeeper, get_football_team_scorers, get_basketball_team_players
+from fetchers import (
+    normalize_team_key, teams_match, is_goalkeeper, get_football_team_scorers,
+    get_basketball_team_players, get_player_victims, goals_against_team,
+)
 
 
 def _norm_cdf(x: float) -> float:
@@ -339,56 +342,69 @@ def analyze_football_scorers(db, match: Match) -> str:
     def _role_it(pos_raw: str) -> str:
         pu = (pos_raw or "").upper()
         pl = pu.lower()
+        if not pu:
+            return "ruolo non indicato"
         if pu in ("F", "FW", "ST", "CF") or any(w in pl for w in ("forward", "striker", "attaccante", "punta")):
             return "Attaccante"
         if pu in ("LW", "RW", "AM", "CAM") or any(w in pl for w in ("wing", "attack", "ala", "trequartista")):
             return "Ala/Treq."
-        if pu in ("M", "MF", "CM") or any(w in pl for w in ("mid", "centrocampista")):
+        if pu in ("M", "MF", "CM", "DM") or any(w in pl for w in ("mid", "centrocampista")):
             return "Centrocampista"
-        return "Giocatore mov."
+        if pu in ("D", "DF", "CB", "LB", "RB") or any(w in pl for w in ("back", "defender", "difensore", "terzino")):
+            return "Difensore"
+        return pos_raw.title()
 
-    def _format_team(team_name: str, players: list[dict], team_lam: float) -> list[str]:
+    def _format_team(team_name: str, players: list[dict], team_lam: float, opponent: str) -> list[str]:
         block = [f"\n👕 <b>{html.escape(team_name)}</b> (Gol previsti squadra: <code>{team_lam:.2f}</code>)"]
         if not players:
-            block.append("   <i>Giocatori offensivi non disponibili nei feed gratuiti per questo club.</i>")
+            block.append("   <i>Nessun marcatore con gol nei feed. Non invento una lista di attaccanti.</i>")
             return block
 
         total_g = sum(p["ext_goals"] + p["int_goals"] for p in players)
         scored_list = []
-        for idx, p in enumerate(players):
-            g_tot = p["ext_goals"] + p["int_goals"]
-            r_it = _role_it(p.get("pos") or "")
+        for p in players:
+            g_ext = int(p["ext_goals"] or 0)
+            g_int = int(p["int_goals"] or 0)
+            g_tot = g_ext + g_int
+            victims = get_player_victims(db, p["name"])
+            vs_opp = goals_against_team(victims, opponent)
             if total_g > 0 and g_tot > 0:
-                share = max(0.12, min(0.45, (g_tot / total_g) * 0.78))
-            elif r_it == "Attaccante":
-                share = max(0.15, 0.29 - idx * 0.03)
-            elif r_it == "Ala/Treq.":
-                share = max(0.12, 0.21 - idx * 0.02)
+                share = max(0.04, min(0.55, g_tot / total_g))
             else:
-                share = max(0.08, 0.14 - idx * 0.01)
-
-            lam_p = min(1.15, team_lam * share)
+                share = 0.08
+            boost = min(0.22, 0.07 * vs_opp)
+            lam_p = min(1.25, team_lam * share * (1.0 + boost))
             prob_score = 1.0 - math.exp(-lam_p)
-            fair_q = round(max(1.35, (1.0 / max(prob_score, 0.05)) * 0.92), 2)
-            scored_list.append((prob_score, fair_q, p, r_it))
+            fair_q = round(max(1.20, (1.0 / max(prob_score, 0.05)) * 0.92), 2)
+            scored_list.append((prob_score, fair_q, p, g_ext, g_int, victims, vs_opp, share))
 
         scored_list.sort(key=lambda x: x[0], reverse=True)
-        for prob_score, fair_q, p, r_it in scored_list[:4]:
-            g_tot = p["ext_goals"] + p["int_goals"]
-            gol_txt = f"{g_tot} gol in stagione" if g_tot > 0 else r_it
+        for prob_score, fair_q, p, g_ext, g_int, victims, vs_opp, share in scored_list[:5]:
+            r_it = _role_it(p.get("pos") or "")
+            vic_txt = ", ".join(f"{html.escape(n)} {g}" for n, g in victims[:3]) or "ancora nessuna nell'archivio"
+            opp_txt = f"contro {html.escape(opponent)}: <b>{vs_opp} gol</b>" if vs_opp else f"contro {html.escape(opponent)}: nessun gol in archivio"
             block.append(
-                f"   ⚽ <b>{html.escape(p['name'])}</b> ({gol_txt})\n"
-                f"      ➔ Probabilità di segnare: <b>{prob_score*100:.0f}%</b> | Quota minima consigliata: <code>{fair_q:.2f}</code>"
+                f"   ⚽ <b>{html.escape(p['name'])}</b> ({html.escape(r_it)})\n"
+                f"      📡 Esterno: <b>{g_ext} gol</b>"
+                + (f" in {p['apps']} gare" if p.get("apps") else "")
+                + f"\n      🧠 Interno (tabellini del bot): <b>{g_int} gol</b>\n"
+                f"      🎯 Vittime preferite: {vic_txt}\n"
+                f"      🆚 {opp_txt}\n"
+                f"      ➔ Segna oggi: <b>{prob_score*100:.0f}%</b> (quota di gol {share*100:.0f}%"
+                + (f", +{int(vs_opp*7)}% perché li ha già bucati" if vs_opp else "")
+                + f") | Quota minima: <code>{fair_q:.2f}</code>"
             )
         return block
 
     lines = [
         "🎯 <b>PROBABILI MARCATORI DELLA PARTITA</b>",
         f"🆚 {html.escape(match.home_team)} vs {html.escape(match.away_team)}",
+        "<i>Ordine per gol reali, non per ruolo. Portieri esclusi. I difensori restano se hanno segnato.</i>",
+        "<i>Vittime preferite = club a cui il giocatore ha segnato nei tabellini archiviati. Transfermarkt blocca lo scaricamento automatico, quindi quei numeri non li invento.</i>",
     ]
-    lines.extend(_format_team(match.home_team, h_players, lam_h))
-    lines.extend(_format_team(match.away_team, a_players, lam_a))
-    lines.append("\n<i>💡 Gioca il marcatore solo se il tuo bookmaker lo offre a una quota uguale o superiore alla 'Quota minima consigliata' (portieri esclusi automaticamente).</i>")
+    lines.extend(_format_team(match.home_team, h_players, lam_h, match.away_team))
+    lines.extend(_format_team(match.away_team, a_players, lam_a, match.home_team))
+    lines.append("\n<i>💡 Gioca il marcatore solo se il bookmaker offre una quota uguale o superiore alla minima.</i>")
     return "\n".join(lines)
 
 
@@ -607,8 +623,10 @@ def _surf_key_engine(surface: str) -> str:
 
 
 def analyze_tennis(db, match: Match) -> dict:
-    surf = _surf_key_engine(match.surface or "Hard")
-    surf_it = {"clay": "terra", "grass": "erba", "indoor": "indoor", "hard": "cemento"}.get(surf, "cemento")
+    raw_surface = (match.surface or "").strip()
+    known_surface = bool(raw_surface)
+    surf = _surf_key_engine(raw_surface) if known_surface else ""
+    surf_it = {"clay": "terra", "grass": "erba", "indoor": "indoor", "hard": "cemento"}.get(surf, "non indicata")
     blob = {}
     try:
         blob = json.loads(match.leaders_json or "{}")
@@ -621,21 +639,21 @@ def analyze_tennis(db, match: Match) -> dict:
     h_career = (home.get("career") or {}) if isinstance(home.get("career"), dict) else {}
     a_career = (away.get("career") or {}) if isinstance(away.get("career"), dict) else {}
 
-    h_surf = _blend_wl(h_season.get(surf), h_career.get(surf))
-    a_surf = _blend_wl(a_season.get(surf), a_career.get(surf))
+    h_surf = _blend_wl(h_season.get(surf), h_career.get(surf)) if surf else (0.5, 0, "n.d.")
+    a_surf = _blend_wl(a_season.get(surf), a_career.get(surf)) if surf else (0.5, 0, "n.d.")
     h_all = _blend_wl(h_season.get("total"), h_career.get("total"))
     a_all = _blend_wl(a_season.get("total"), a_career.get("total"))
-    use_surf = (h_surf[1] + a_surf[1]) >= 6
-    rh = 0.72 * h_surf[0] + 0.28 * h_all[0] if use_surf else h_all[0]
-    ra = 0.72 * a_surf[0] + 0.28 * a_all[0] if use_surf else a_all[0]
-    nh, na = h_surf[1] + h_all[1], a_surf[1] + a_all[1]
-    shrunk_h = (rh * nh + 0.5 * 8.0) / (nh + 8.0)
-    shrunk_a = (ra * na + 0.5 * 8.0) / (na + 8.0)
+    use_surf = known_surface and (h_surf[1] + a_surf[1]) >= 4
+    rh = 0.8 * h_surf[0] + 0.2 * h_all[0] if use_surf else h_all[0]
+    ra = 0.8 * a_surf[0] + 0.2 * a_all[0] if use_surf else a_all[0]
+    nh, na = (h_surf[1] + h_all[1]) if use_surf else h_all[1], (a_surf[1] + a_all[1]) if use_surf else a_all[1]
+    shrunk_h = (rh * nh + 0.5 * 6.0) / (nh + 6.0) if nh else 0.5
+    shrunk_a = (ra * na + 0.5 * 6.0) / (na + 6.0) if na else 0.5
     p1 = shrunk_h / max(0.01, shrunk_h + shrunk_a)
     sample = (h_surf[1] + a_surf[1] + h_all[1] + a_all[1]) / 2.0
-    conf = 1.0 - math.exp(-sample / 28.0)
-    conf = min(0.92, max(0.25, conf))
-    has_data = sample > 0
+    has_data = (h_all[1] + a_all[1] + h_surf[1] + a_surf[1]) > 0
+    conf = 1.0 - math.exp(-sample / 12.0) if has_data else 0.0
+    conf = min(0.88, max(0.22, conf)) if has_data else 0.0
     if not has_data:
         p1 = 0.5
         conf = 0.0
@@ -655,13 +673,21 @@ def analyze_tennis(db, match: Match) -> dict:
     dog_set_code = "TENNIS_SET_AWAY" if p1 >= p2 else "TENNIS_SET_HOME"
     fav_20 = "TENNIS_2_0_HOME" if p1 >= p2 else "TENNIS_2_0_AWAY"
 
-    if has_data:
+    if has_data and use_surf:
         cross = (
-            f"Su {surf_it}, {match.home_team} {h_surf[2]} contro {match.away_team} {a_surf[2]}. "
-            f"Totale: {match.home_team} {h_all[2]}, {match.away_team} {a_all[2]}."
+            f"Oggi si gioca su {surf_it}. {match.home_team} su questa superficie {h_surf[2]} "
+            f"(totale {h_all[2]}). {match.away_team} {a_surf[2]} (totale {a_all[2]})."
+        )
+    elif has_data:
+        cross = (
+            f"Superficie del tabellone: {surf_it}. Sulla superficie di oggi i match sono pochi, "
+            f"quindi uso il totale: {match.home_team} {h_all[2]}, {match.away_team} {a_all[2]}."
         )
     else:
-        cross = "Non ci sono ancora vittorie/sconfitte sulla superficie: la stima resta 50-50 e non inventa un favorito."
+        cross = (
+            f"Superficie del tabellone: {surf_it}. Le vittorie/sconfitte dei due giocatori non sono ancora in scheda: "
+            f"la stima resta 50-50, non invento un favorito."
+        )
     base = (
         f"{cross} Bradley-Terry con prior (fiducia {conf*100:.0f}%) dà {match.home_team} al {p1*100:.0f}% "
         f"e {match.away_team} al {p2*100:.0f}%."
@@ -686,11 +712,20 @@ def analyze_tennis(db, match: Match) -> dict:
         c["odds"], c["is_value"], c["ev"], c["real_q"] = _check_value(c["prob"], odds_dict, c["keys"])
     picks = _pick_diverse_three_tiers(candidates, match_seed=match.id or 0)
     slam_tag = " 🏆 <b>TORNEO DEL GRANDE SLAM</b>" if match.is_slam else ""
+    def _surf_line(season: dict, career: dict) -> str:
+        bits = []
+        for key, label in (("clay", "terra"), ("hard", "cemento"), ("indoor", "indoor"), ("grass", "erba")):
+            _wr, n, txt = _blend_wl(season.get(key), career.get(key))
+            if n:
+                bits.append(f"{label} {txt}")
+        return ", ".join(bits) or "nessuna superficie in scheda"
+
     summary = (
         "📊 <b>QUADRO STATISTICO TENNIS</b>\n"
-        f"• <b>Superficie:</b> <code>{surf_it}</code>{slam_tag}\n"
-        f"• <b>{html.escape(match.home_team)}:</b> {html.escape(h_surf[2])} su questa superficie, totale {html.escape(h_all[2])}\n"
-        f"• <b>{html.escape(match.away_team)}:</b> {html.escape(a_surf[2])} su questa superficie, totale {html.escape(a_all[2])}\n"
+        f"• <b>Superficie di oggi:</b> <code>{surf_it}</code>{slam_tag}\n"
+        f"• <b>{html.escape(match.home_team)} per superficie:</b> {html.escape(_surf_line(h_season, h_career))}\n"
+        f"• <b>{html.escape(match.away_team)} per superficie:</b> {html.escape(_surf_line(a_season, a_career))}\n"
+        f"• <b>Usata nel calcolo:</b> {'superficie di oggi' if use_surf else 'totale, perché la superficie di oggi ha pochi match'}\n"
         f"• <b>Modello:</b> {html.escape(match.home_team)} <code>{p1*100:.0f}%</code> — <code>{p2*100:.0f}%</code> {html.escape(match.away_team)} (fiducia campione <code>{conf*100:.0f}%</code>)"
     )
     return {"picks": picks, "summary": summary, "edge_score": abs(p1 - 0.5)}
@@ -698,36 +733,40 @@ def analyze_tennis(db, match: Match) -> dict:
 
 def format_match_stats_comparison(db, match: Match) -> str:
     lines = [
-        "📊 <b>SCHEDA STATISTICA COMPLETA DELLA PARTITA</b>",
-        f"🆚 <b>{html.escape(match.home_team)}</b> vs <b>{html.escape(match.away_team)}</b>\n",
+        "📊 <b>SCHEDA STATISTICA DELLA PARTITA</b>",
+        f"🆚 <b>{html.escape(match.home_team)}</b> vs <b>{html.escape(match.away_team)}</b>",
+        "<i>Interne = partite archiviate dal bot. Esterne = classifiche e medie dei feed.</i>\n",
     ]
-    for side_lbl, t_name in (("🏠 SQUADRA DI CASA", match.home_team), ("✈️ SQUADRA OSPITE", match.away_team)):
+    for side_lbl, t_name in (("CASA", match.home_team), ("OSPITE", match.away_team)):
         ext = _find_ext_stat(db, match.sport, match.league_code, t_name)
         internal = _find_int_stat(db, match.sport, t_name)
-        lines.append(f"{side_lbl}: <b>{html.escape(t_name)}</b>")
-
+        lines.append(f"<b>{side_lbl}: {html.escape(t_name)}</b>")
+        lines.append("🧠 <b>INTERNE</b>")
         if internal and internal.games_played > 0:
             lines.append(
-                f"  • <b>Bilancio stagionale:</b> {internal.games_played} gare ({internal.wins} Vittorie, {internal.draws} Pareggi, {internal.losses} Sconfitte)\n"
-                f"  • <b>Ultime 5 partite:</b> {format_form_it(internal.recent_form)}\n"
-                f"  • <b>Media realizzativa:</b> <code>{internal.gf_avg:.2f}</code> fatti / <code>{internal.ga_avg:.2f}</code> subiti a gara"
+                f"  • {internal.games_played} gare archiviate ({internal.wins}V-{internal.draws}P-{internal.losses}S)\n"
+                f"  • Ultime 5: {format_form_it(internal.recent_form)}\n"
+                f"  • Media: <code>{internal.gf_avg:.2f}</code> fatti / <code>{internal.ga_avg:.2f}</code> subiti"
             )
             if match.sport == "football":
                 lines.append(
-                    f"  • <b>Rendimento 1° Tempo:</b> <code>{internal.ht_gf_avg:.2f}</code> gol fatti / <code>{internal.ht_ga_avg:.2f}</code> subiti\n"
-                    f"  • <b>Tendenze Gol:</b> Over 2.5 nel <code>{internal.over_25_pct:.0f}%</code> delle gare | Entrambe segnano nel <code>{internal.btts_pct:.0f}%</code>\n"
-                    f"  • <b>Corner &amp; Cartellini:</b> 🚩 <code>{internal.corners_for_avg:.1f}</code> angoli a favore | 🟨 <code>{internal.cards_for_avg:.1f}</code> cartellini a gara"
+                    f"  • 1° tempo: <code>{internal.ht_gf_avg:.2f}</code> fatti / <code>{internal.ht_ga_avg:.2f}</code> subiti\n"
+                    f"  • Over 2.5: <code>{internal.over_25_pct:.0f}%</code> | Entrambe segnano: <code>{internal.btts_pct:.0f}%</code>\n"
+                    f"  • Angoli: <code>{internal.corners_for_avg:.1f}</code> | Cartellini: <code>{internal.cards_for_avg:.1f}</code>"
                 )
-        elif ext and ext.games_played > 0:
+        else:
+            lines.append("  • Nessuna partita ancora nell'archivio del bot per questa squadra.")
+        lines.append("📡 <b>ESTERNE</b>")
+        if ext and (ext.games_played > 0 or ext.points_for_avg > 0):
             lines.append(
-                f"  • <b>Classifica esterna:</b> Posizione <code>#{ext.rank or '-'}</code> ({ext.wins}V - {ext.draws}P - {ext.losses}S)\n"
-                f"  • <b>Media:</b> <code>{ext.points_for_avg:.2f}</code> fatti / <code>{ext.points_against_avg:.2f}</code> subiti"
+                f"  • Classifica feed: #{ext.rank or '-'} ({ext.wins}V-{ext.draws}P-{ext.losses}S, {ext.games_played} gare)\n"
+                f"  • Media feed: <code>{ext.points_for_avg:.2f}</code> fatti / <code>{ext.points_against_avg:.2f}</code> subiti"
             )
         else:
-            lines.append("  • <i>Squadra di coppa/torneo senza storico sufficiente in campionato: usate stime medie della competizione.</i>")
+            lines.append("  • Nessuna classifica esterna per questa squadra in questo campionato.")
         lines.append("")
-
     return "\n".join(lines)
+
 
 
 def analyze_match(db, match: Match, save_predictions: bool = True) -> dict:
