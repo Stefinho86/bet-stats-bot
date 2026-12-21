@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import requests as std_requests
 
@@ -951,6 +952,198 @@ def fetch_espn_basketball(db, dates_iso: list[str]) -> int:
                 if created:
                     added += 1
             db.commit()
+    return added
+
+
+# Campionati del menu che ESPN pubblica davvero. Senza questo il Portogallo
+# (e quasi tutte le altre leghe) restano vuoti: TheSportsDB gratis dà solo
+# la prossima partita, theScore non ha lo slug.
+ESPN_SOCCER = {
+    "ita.1": ("it", "Serie A", "ita.1"),
+    "ita.2": ("it", "Serie B", "ita.2"),
+    "ita.coppa_italia": ("it", "Coppa Italia", "ita.coppa_italia"),
+    "esp.1": ("es", "La Liga", "esp.1"),
+    "esp.2": ("es", "La Liga 2", "esp.2"),
+    "esp.copa_del_rey": ("es", "Copa del Rey", "esp.copa_del_rey"),
+    "eng.1": ("en", "Premier League", "eng.1"),
+    "eng.2": ("en", "Championship", "eng.2"),
+    "eng.3": ("en", "League One", "eng.3"),
+    "eng.4": ("en", "League Two", "eng.4"),
+    "eng.5": ("en", "National League", "eng.5"),
+    "eng.fa": ("en", "FA Cup", "eng.fa"),
+    "eng.league_cup": ("en", "EFL Cup (Carabao)", "eng.league_cup"),
+    "fra.1": ("fr", "Ligue 1", "fra.1"),
+    "fra.2": ("fr", "Ligue 2", "fra.2"),
+    "fra.coupe_de_france": ("fr", "Coupe de France", "fra.coupe_de_france"),
+    "ger.1": ("de", "Bundesliga", "ger.1"),
+    "ger.2": ("de", "2. Bundesliga", "ger.2"),
+    "ger.dfb_pokal": ("de", "DFB-Pokal (Coppa)", "ger.dfb_pokal"),
+    "bel.1": ("be", "Pro League", "bel.1"),
+    "ned.1": ("nl", "Eredivisie", "ned.1"),
+    "ned.2": ("nl", "Eerste Divisie", "ned.2"),
+    "ned.cup": ("nl", "KNVB Beker (Coppa)", "ned.cup"),
+    "sco.1": ("sc", "Premiership", "sco.1"),
+    "sco.2": ("sc", "Championship", "sco.2"),
+    "sco.cis": ("sc", "Scottish League Cup", "sco.cis"),
+    "tur.1": ("tr", "Süper Lig", "tur.1"),
+    "den.1": ("dk", "Superliga", "den.1"),
+    "por.1": ("pt", "Primeira Liga", "por.1"),
+    "por.taca.portugal": ("pt", "Taça de Portugal", "por.taca.portugal"),
+    "nor.1": ("no", "Eliteserien", "nor.1"),
+    "swe.1": ("se", "Allsvenskan", "swe.1"),
+    "usa.1": ("us", "MLS", "usa.1"),
+    "usa.usl.1": ("us", "USL Championship", "usa.usl.1"),
+    "usa.usl.l1": ("us", "USL League One", "usa.usl.l1"),
+    "usa.open": ("us", "US Open Cup", "usa.open"),
+    "aut.1": ("at", "Bundesliga", "aut.1"),
+    "uefa.champions": ("eu", "Champions League", "uefa.champions"),
+    "uefa.europa": ("eu", "Europa League", "uefa.europa"),
+    "uefa.europa.conf": ("eu", "Conference League", "uefa.europa.conf"),
+    "uefa.super_cup": ("eu", "Supercoppa Europea", "uefa.super_cup"),
+    "fifa.world": ("fifa", "Coppa del Mondo FIFA", "fifa.world"),
+    "fifa.cwc": ("fifa", "Mondiale per Club FIFA", "fifa.cwc"),
+    "fifa.worldq.uefa": ("fifa", "Qualificazioni Mondiali UEFA", "fifa.worldq.uefa"),
+    "uefa.nations": ("fifa", "UEFA Nations League", "uefa.nations"),
+    "fifa.friendly": ("fifa", "Amichevoli Internazionali", "fifa.friendly"),
+}
+
+
+def _save_espn_soccer_standings(db, league_code: str, data: dict) -> int:
+    entries = []
+    _espn_walk_entries(data, entries)
+    saved = 0
+    seen = set()
+    for entry in entries:
+        team = entry.get("team") if isinstance(entry, dict) else None
+        if not isinstance(team, dict):
+            continue
+        name = (team.get("displayName") or team.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        bag = _espn_stat_map(entry)
+        gp = _espn_stat_num(bag, "gamesPlayed") or 0
+        pf = _espn_stat_num(bag, "pointsFor")
+        pa = _espn_stat_num(bag, "pointsAgainst")
+        if gp <= 0 or pf is None or pa is None:
+            continue
+        seen.add(name)
+        row = db.query(TeamStat).filter_by(sport="football", league_code=league_code, team_name=name[:120]).first()
+        if not row:
+            row = TeamStat(sport="football", league_code=league_code, team_name=name[:120])
+            db.add(row)
+        row.games_played = int(gp)
+        row.wins = int(_espn_stat_num(bag, "wins") or 0)
+        row.draws = int(_espn_stat_num(bag, "ties") or 0)
+        row.losses = int(_espn_stat_num(bag, "losses") or 0)
+        row.points_for_avg = round(pf / gp, 2)
+        row.points_against_avg = round(pa / gp, 2)
+        rank = _espn_stat_num(bag, "rank")
+        row.rank = int(rank) if rank else None
+        row.updated_at = datetime.utcnow()
+        saved += 1
+    return saved
+
+
+def _espn_soccer_job(job: tuple):
+    kind, _code, slug, ds = job
+    if kind == "standings":
+        data = _safe_get(f"https://site.api.espn.com/apis/v2/sports/soccer/{slug}/standings", use_std=True)
+        return job, data
+    data = _safe_get(
+        f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard",
+        params={"dates": ds, "limit": 300},
+        use_std=True,
+    )
+    return job, data
+
+
+def fetch_espn_soccer(db, dates_iso: list[str]) -> int:
+    """Calendario calcio dei prossimi 7 giorni da ESPN, data di Roma, kickoff già passato escluso."""
+    valid = set(dates_iso)
+    today = datetime.now(TZ).date()
+    stamps = [(today + timedelta(days=i)).strftime("%Y%m%d") for i in range(-1, ROLLING_DAYS + 1)]
+    now = now_utc_naive()
+    jobs = []
+    for l_code, (_c, _n, slug) in ESPN_SOCCER.items():
+        jobs.append(("standings", l_code, slug, None))
+        for ds in stamps:
+            jobs.append(("score", l_code, slug, ds))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_espn_soccer_job, jobs))
+
+    added = 0
+    per_league: dict[str, int] = {}
+    seen_ids = set()
+    for job, data in results:
+        kind, l_code, slug, _ds = job
+        c_code, l_name, _slug = ESPN_SOCCER[l_code]
+        if not data:
+            continue
+        if kind == "standings":
+            try:
+                _save_espn_soccer_standings(db, l_code, data)
+            except Exception as exc:
+                db.rollback()
+                logger.warning("Classifica calcio ESPN %s: %s", slug, exc)
+            continue
+        for ev in data.get("events") or []:
+            ev_id = str(ev.get("id") or "")
+            if not ev_id or ev_id in seen_ids:
+                continue
+            comps = ev.get("competitions") or []
+            comp = comps[0] if comps else {}
+            status = ((comp.get("status") or {}).get("type") or {})
+            state = (status.get("state") or "").lower()
+            try:
+                kickoff_utc, local_date = _parse_datetime(ev.get("date") or comp.get("date"))
+            except Exception:
+                continue
+            if local_date not in valid or kickoff_utc <= now or state not in ("pre", ""):
+                continue
+            home = away = None
+            for side in comp.get("competitors") or []:
+                team = side.get("team") or {}
+                item = {
+                    "name": (team.get("displayName") or team.get("name") or "").strip(),
+                    "id": str(team.get("id") or ""),
+                }
+                if side.get("homeAway") == "home":
+                    home = item
+                elif side.get("homeAway") == "away":
+                    away = item
+            if not home or not away or not home["name"] or not away["name"]:
+                continue
+            seen_ids.add(ev_id)
+            ext_id = f"espn_soc_{slug}_{ev_id}"[:120]
+            match = db.query(Match).filter_by(external_id=ext_id).first()
+            created = False
+            if not match:
+                dup = _match_already_exists(db, "football", l_code, local_date, home["name"], away["name"])
+                match = dup if dup else Match(external_id=ext_id)
+                if not dup:
+                    db.add(match)
+                    created = True
+            match.sport = "football"
+            match.country_code = c_code
+            match.league_code = l_code
+            match.league_name = l_name
+            match.match_date = local_date
+            match.kickoff_utc = kickoff_utc
+            match.home_team = home["name"][:120]
+            match.away_team = away["name"][:120]
+            if home["id"]:
+                match.home_team_id = home["id"][:60]
+            if away["id"]:
+                match.away_team_id = away["id"][:60]
+            match.espn_event_id = ev_id[:60]
+            match.status = "SCHEDULED"
+            match.updated_at = datetime.utcnow()
+            per_league[l_code] = per_league.get(l_code, 0) + 1
+            if created:
+                added += 1
+    db.commit()
+    filled = ", ".join(f"{k}={v}" for k, v in sorted(per_league.items()) if v)
+    logger.info("Calcio ESPN finestra Roma: %d partite nuove. In calendario: %s", added, filled or "nessuna")
     return added
 
 
@@ -2362,6 +2555,13 @@ def sync_all_data() -> dict:
         except Exception as e:
             db.rollback()
             logger.warning("Errore basket ESPN: %s", e)
+
+        try:
+            soc_added = fetch_espn_soccer(db, dates_iso)
+            logger.info("Calcio ESPN (finestra Roma): +%d partite", soc_added)
+        except Exception as e:
+            db.rollback()
+            logger.warning("Errore calcio ESPN: %s", e)
 
         try:
             tn_added, tn_diag = fetch_tennis_7d_all_sources(db, dates_iso)
