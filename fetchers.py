@@ -1,10 +1,12 @@
 import csv
+import html
 import io
 import json
 import logging
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 import requests as std_requests
 
@@ -46,6 +48,38 @@ _THESCORE_DISCOVERED_SLUGS: dict[str, str] = {}
 
 # Tutte le varianti possibili per riconoscere ed ESCLUDERE i portieri ovunque
 GK_CODES = {"g", "gk", "por", "pt", "goalkeeper", "portiere", "goalie", "torwart", "gardien", "portero"}
+
+
+def window_dates() -> list[str]:
+    """7 giorni di calendario di Roma: oggi compreso, il giorno già passato non c'è."""
+    today = datetime.now(TZ).date()
+    return [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(ROLLING_DAYS)]
+
+
+def now_utc_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def apply_upcoming(query):
+    """Solo partite della finestra il cui calcio d'inizio non è ancora passato."""
+    dates = window_dates()
+    now = now_utc_naive()
+    return query.filter(
+        Match.match_date >= dates[0],
+        Match.match_date <= dates[-1],
+        Match.status == "SCHEDULED",
+        (Match.kickoff_utc.is_(None)) | (Match.kickoff_utc > now),
+    )
+
+
+def purge_outside_window(db):
+    """Toglie i giorni fuori dai 7 e ogni evento il cui orario di inizio è già passato."""
+    dates = window_dates()
+    now = now_utc_naive()
+    db.query(Match).filter(Match.match_date < dates[0]).delete(synchronize_session=False)
+    db.query(Match).filter(Match.match_date > dates[-1]).delete(synchronize_session=False)
+    db.query(Match).filter(Match.kickoff_utc.isnot(None), Match.kickoff_utc <= now).delete(synchronize_session=False)
+    db.commit()
 
 
 def is_goalkeeper(pos_str: str) -> bool:
@@ -409,157 +443,278 @@ def _resolve_working_thescore_slug(league_code: str, slug_candidates: list[str])
 
 
 # =====================================================================
-# MOTORE 1: TENNIS 7 GIORNI (TennisExplorer TUTTI I CIRCUITI + TSDB eventsday + OddsAPI)
 # =====================================================================
-def _parse_tennisexplorer_html(html_txt: str, def_cat: str) -> list[dict]:
-    """
-    Su TennisExplorer quando type=atp-single non ha match ATP principali (es. pausa natalizia 20-26 dicembre),
-    la pagina senza filtro `type` mostra TUTTI i match professionistici (Next Gen, Challenger, ITF M15/M25/W15/W35, Esibizioni).
-    Inoltre i link giocatore possono essere `/player/nome/` con o senza slash iniziale.
-    """
-    if not html_txt:
+# TENNIS: TenniStack (TennisExplorer è una shell vuota) + TSDB + Odds API
+# =====================================================================
+def _html_text(fragment: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", fragment or "")
+    return re.sub(r"\s+", " ", html.unescape(txt)).strip()
+
+
+def _name_key(name: str) -> str:
+    raw = unicodedata.normalize("NFD", name or "")
+    raw = "".join(ch for ch in raw if unicodedata.category(ch) != "Mn").lower()
+    parts = re.sub(r"[^a-z\s]", " ", raw).split()
+    parts = [p for p in parts if len(p) > 2]
+    parts.sort(key=len, reverse=True)
+    return parts[0] if parts else ""
+
+
+def _surface_key(surface: str) -> str:
+    s = (surface or "").lower()
+    if "grass" in s or "erba" in s:
+        return "grass"
+    if "clay" in s or "terra" in s:
+        return "clay"
+    if "indoor" in s or "sintet" in s or "carpet" in s:
+        return "indoor"
+    return "hard"
+
+
+def _stack_circuit(badge: str, tournament: str) -> tuple[str, str, bool] | None:
+    full = f"{badge} {tournament}".lower()
+    if any(k in full for k in ("double", "doppio", "doubles")):
+        return None
+    is_slam = any(k in full for k in ("australian open", "roland garros", "french open", "wimbledon", "us open"))
+    women = any(k in full for k in ("wta", "women", "womens", "femmin")) or bool(re.search(r"\bw\d{2}\b", full))
+    if women:
+        return "wta", "wta", is_slam
+    if "atp" in full and "challenger" not in full and "itf" not in full:
+        return "atp", "atp", is_slam
+    return "chal", "challenger", False
+
+
+def _is_stack_match_row(attrs: str) -> bool:
+    return bool(
+        re.search(r'\bclass="[^"]*\bm\b', attrs)
+        or 'class="m ' in attrs
+        or 'class="m"' in attrs
+    )
+
+
+def _parse_tennistack_day(html_txt: str, fallback_day: str) -> list[dict]:
+    if not html_txt or "data-href" not in html_txt:
         return []
-
-    main_part = re.split(r'id=["\']?right["\']?|class=["\']?rbox', html_txt, maxsplit=1, flags=re.I)[0]
-    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", main_part, flags=re.DOTALL | re.IGNORECASE)
-
-    parsed_matches = []
-    current_tourn = f"{def_cat} Tour"
-    pending = None
-
-    for r_html in rows:
-        # Riga intestazione torneo
-        if re.search(r"class=['\"]?[^'\">]*\bhead\b", r_html, re.I):
-            t_clean = re.sub(r"<[^>]+>", " ", r_html)
-            t_clean = re.sub(r"\s+", " ", t_clean).strip()
-            t_clean = re.sub(r"\b(H2H|home|result|1|2|3|4|5)\b", "", t_clean, flags=re.I).strip(" -|")
-            if len(t_clean) >= 3:
-                current_tourn = t_clean[:90]
+    rows = re.findall(r"<tr\b([^>]*)>([\s\S]*?)</tr>", html_txt, flags=re.I)
+    tournament, badge, surface = "Tennis", "", "Hard"
+    parsed, pending = [], None
+    for attrs, body in rows:
+        if "t-head" in attrs:
+            title = ""
+            m_title = re.search(r'title="([^"]+)"', attrs) or re.search(r'title="([^"]+)"', body)
+            if m_title:
+                title = html.unescape(m_title.group(1))
+                bit = title.split("·")
+                if len(bit) > 1 and bit[1].strip():
+                    surface = bit[1].strip()
+            b_m = re.search(r'tbadge[^>]*>([\s\S]*?)</span>', body, flags=re.I)
+            n_m = re.search(r'tname[^>]*>([\s\S]*?)</a>', body, flags=re.I)
+            if b_m:
+                badge = _html_text(b_m.group(1))
+            if n_m:
+                tournament = _html_text(n_m.group(1)) or tournament
             pending = None
             continue
-
-        # Cerca cella t-name (o link /player/ nella riga)
-        td_m = re.search(r"<td[^>]*class=['\"]?[^'\">]*t-name[^'\">]*['\"]?[^>]*>(.*?)</td>", r_html, flags=re.DOTALL | re.I)
-        search_zone = td_m.group(1) if td_m else r_html
-
-        p_links = re.findall(r"href=['\"]/?player/[^'\"]+['\"][^>]*>([^<]+)</a>", search_zone, flags=re.I)
-        if not p_links:
+        if not _is_stack_match_row(attrs):
             continue
-        # Se ci sono 2 giocatori nella stessa cella o barra '/' è un doppio -> salta
-        if len(p_links) >= 2 or "/" in search_zone.replace("</a>", "").replace("<a", ""):
+        dead = bool(re.search(r"\b(lose|win|is-live|retired|walkover)\b", attrs))
+        href_m = re.search(r'data-href="([^"]+)"', attrs)
+        href = html.unescape(href_m.group(1)) if href_m else ""
+        name_m = re.search(r'class="nf">([\s\S]*?)</span>', body, flags=re.I)
+        name = _html_text(name_m.group(1)) if name_m else ""
+        time_m = re.search(r'datetime="([^"]+)"', body)
+        kick = time_m.group(1) if time_m else ""
+        rnd_m = re.search(r'class="rnd">([\s\S]*?)</span>', body, flags=re.I)
+        rnd = _html_text(rnd_m.group(1)) if rnd_m else ""
+        if not name or "/" in name:
             pending = None
             continue
-
-        p_name = p_links[0].strip()
-        if len(p_name) < 3 or "/" in p_name:
-            pending = None
-            continue
-
-        # Accetta solo righe che fanno parte di una tabella match (hanno orario HH:MM, match-detail o sono la 2a riga `r...b`)
-        t_match = re.search(r">\s*(\d{1,2}:\d{2})\s*<", r_html)
-        detail_m = re.search(r"match-detail/\?id=(\d+)", r_html, re.I)
-        detail_id = detail_m.group(1) if detail_m else None
-        res_match = re.search(r"<td[^>]*class=['\"]?[^'\">]*\bresult\b[^'\">]*['\"]?[^>]*>\s*(\d+)\s*</td>", r_html, re.I)
-        sets_val = int(res_match.group(1)) if res_match else None
-
         if pending is None:
-            if not t_match and not detail_id:
-                continue  # Evita link giocatori sparsi in news o sidebar!
-            pending = {
-                "p1": p_name,
-                "time": t_match.group(1) if t_match else "12:00",
-                "s1": sets_val,
-                "tourn": current_tourn,
-                "detail_id": detail_id,
-            }
-        else:
-            if p_name.lower() == pending["p1"].lower():
+            if not href:
                 continue
-            parsed_matches.append({
-                "tourn": pending["tourn"],
-                "time": pending["time"],
-                "p1": pending["p1"],
-                "p2": p_name,
-                "s1": pending["s1"],
-                "s2": sets_val,
-                "detail_id": pending["detail_id"] or detail_id,
-            })
+            pending = {"href": href, "kick": kick, "name": name, "round": rnd, "dead": dead,
+                       "tournament": tournament, "badge": badge, "surface": surface}
+            continue
+        if href and href != pending["href"]:
+            pending = {"href": href, "kick": kick, "name": name, "round": rnd, "dead": dead,
+                       "tournament": tournament, "badge": badge, "surface": surface}
+            continue
+        if pending["dead"] or dead or not pending["kick"]:
             pending = None
+            continue
+        circuit = _stack_circuit(pending["badge"], pending["tournament"])
+        if not circuit:
+            pending = None
+            continue
+        try:
+            kickoff_utc, local_date = _parse_datetime(pending["kick"])
+        except Exception:
+            pending = None
+            continue
+        c_code, l_code, is_slam = circuit
+        parsed.append({
+            "href": pending["href"],
+            "kickoff_utc": kickoff_utc,
+            "local_date": local_date or fallback_day,
+            "p1": pending["name"],
+            "p2": name,
+            "round": pending["round"] or rnd,
+            "tournament": pending["tournament"],
+            "badge": pending["badge"],
+            "surface": pending["surface"] or "Hard",
+            "c_code": c_code,
+            "l_code": l_code,
+            "is_slam": is_slam,
+        })
+        pending = None
+    return parsed
 
-    return parsed_matches
+
+def _cell_wl(cell_html: str):
+    m = re.search(r"(\d+)\s*/\s*(\d+)", _html_text(cell_html))
+    if not m:
+        return None
+    return [int(m.group(1)), int(m.group(2))]
+
+
+def _add_wl(bucket: dict, key: str, pair):
+    if not pair:
+        return
+    prev = bucket.get(key) or [0, 0]
+    bucket[key] = [prev[0] + pair[0], prev[1] + pair[1]]
+
+
+def _parse_tennistack_splits(html_txt: str) -> dict:
+    a_s, b_s, a_c, b_c = {}, {}, {}, {}
+    season = re.search(r'id="wl-season"[\s\S]*?<table class="t wl-t">([\s\S]*?)</table>', html_txt or "", flags=re.I)
+    if season:
+        for chunk in re.findall(r"<tr[\s\S]*?</tr>", season.group(1), flags=re.I):
+            surf = re.search(r'title="(clay|hard|grass|indoor|carpet)"', chunk, flags=re.I)
+            if surf:
+                key = surf.group(1).lower()
+            elif re.search(r"<td>\s*Total\s*</td>", chunk, flags=re.I):
+                key = "total"
+            else:
+                continue
+            cells = re.findall(r'<td class="c">([\s\S]*?)</td>', chunk, flags=re.I)
+            if cells:
+                a_s[key] = _cell_wl(cells[0]) or [0, 0]
+            if len(cells) > 1:
+                b_s[key] = _cell_wl(cells[1]) or [0, 0]
+    names = [_html_text(x) for x in re.findall(r'class="vs-name">([\s\S]*?)</a>', html_txt or "", flags=re.I)]
+    for panel_id, dest in (("wl-career-a", a_c), ("wl-career-b", b_c)):
+        panel = re.search(rf'id="{panel_id}"[\s\S]*?<table class="t wl-t">([\s\S]*?)</table>', html_txt or "", flags=re.I)
+        if not panel:
+            continue
+        for chunk in re.findall(r"<tr[\s\S]*?</tr>", panel.group(1), flags=re.I):
+            cells = re.findall(r'<td class="c">([\s\S]*?)</td>', chunk, flags=re.I)
+            if not cells or not re.search(r"20\d{2}|19\d{2}", _html_text(cells[0])):
+                continue
+            keys = ("total", "clay", "hard", "indoor", "grass", "carpet")
+            for idx, key in enumerate(keys):
+                if idx + 1 < len(cells):
+                    _add_wl(dest, key, _cell_wl(cells[idx + 1]))
+    return {"order": names, "a": {"season": a_s, "career": a_c}, "b": {"season": b_s, "career": b_c}}
+
+
+def _align_splits(splits: dict, home: str, away: str) -> dict:
+    left, right = splits.get("a") or {}, splits.get("b") or {}
+    order = splits.get("order") or []
+    if order:
+        if _name_key(order[0]) and _name_key(home) and _name_key(order[0]) != _name_key(home):
+            left, right = right, left
+    return {"home": left, "away": right}
+
+
+def _upsert_tennis_match(db, item: dict) -> bool:
+    now = now_utc_naive()
+    if item["local_date"] not in set(window_dates()):
+        return False
+    if item["kickoff_utc"] <= now:
+        return False
+    ext_id = f"tnstk_{item['href'].strip('/')}"[:120]
+    league = item["tournament"][:110]
+    if item["round"]:
+        league = f"{league} ({item['round']})"[:140]
+    else:
+        league = league[:140]
+    match = db.query(Match).filter_by(external_id=ext_id).first()
+    created = False
+    if not match:
+        dup = _match_already_exists(db, "tennis", item["l_code"], item["local_date"], item["p1"], item["p2"])
+        match = dup if dup else Match(external_id=ext_id)
+        if not dup:
+            db.add(match)
+            created = True
+    match.sport = "tennis"
+    match.country_code = item["c_code"]
+    match.league_code = item["l_code"]
+    match.league_name = league
+    match.match_date = item["local_date"]
+    match.kickoff_utc = item["kickoff_utc"]
+    match.home_team = item["p1"][:120]
+    match.away_team = item["p2"][:120]
+    match.surface = _surface_key(item["surface"]).title() if item["surface"] else "Hard"
+    if _surface_key(item["surface"]) == "clay":
+        match.surface = "Clay"
+    elif _surface_key(item["surface"]) == "grass":
+        match.surface = "Grass"
+    elif _surface_key(item["surface"]) == "indoor":
+        match.surface = "Indoor"
+    else:
+        match.surface = "Hard"
+    match.is_slam = item["is_slam"]
+    match.status = "SCHEDULED"
+    match.updated_at = datetime.utcnow()
+    return created
+
+
+def _enrich_tennis_splits(db, limit: int = 40):
+    now = now_utc_naive()
+    rows = []
+    for m in db.query(Match).filter(Match.sport == "tennis", Match.status == "SCHEDULED").all():
+        if not (m.external_id or "").startswith("tnstk_"):
+            continue
+        if not m.kickoff_utc or m.kickoff_utc <= now:
+            continue
+        if m.leaders_json and '"home"' in m.leaders_json:
+            continue
+        rows.append(m)
+    rows.sort(key=lambda m: m.kickoff_utc)
+    done = 0
+    for m in rows[:limit]:
+        path = "/" + m.external_id[len("tnstk_"):]
+        page = _safe_get_text("https://tennistack.com" + path, timeout=8, use_std=True)
+        if not page or "wl-season" not in page:
+            continue
+        aligned = _align_splits(_parse_tennistack_splits(page), m.home_team, m.away_team)
+        aligned["surface"] = _surface_key(m.surface or "")
+        m.leaders_json = json.dumps(aligned, ensure_ascii=False)
+        done += 1
+    if done:
+        db.commit()
+    return done
 
 
 def fetch_tennis_7d_all_sources(db, dates_iso: list[str]) -> tuple[int, str]:
     valid_dates = set(dates_iso)
     added = 0
-    diag_info = "no_data"
+    parsed_total = 0
+    now = now_utc_naive()
 
-    # 1. TennisExplorer: scarica sia ATP, WTA sia la pagina globale (che include Challenger / ITF / Esibizioni invernali!)
     for d_iso in dates_iso:
-        y, m, d = d_iso.split("-")
-        m_int, d_int = str(int(m)), str(int(d))
-        for tour_params, def_cat in (
-            ({"type": "atp-single", "year": y, "month": m_int, "day": d_int}, "ATP"),
-            ({"type": "wta-single", "year": y, "month": m_int, "day": d_int}, "WTA"),
-            ({"year": y, "month": m_int, "day": d_int}, "Challenger/ITF"),
-        ):
-            html_txt = _safe_get_text("https://www.tennisexplorer.com/matches/", params=tour_params, use_std=False)
-            if not html_txt or "player/" not in html_txt:
-                html_txt = _safe_get_text("https://www.tennisexplorer.com/matches/", params=tour_params, use_std=True)
-            if not html_txt:
+        html_txt = _safe_get_text("https://tennistack.com/", params={"date": d_iso}, timeout=18, use_std=True)
+        found = _parse_tennistack_day(html_txt or "", d_iso)
+        parsed_total += len(found)
+        for item in found:
+            if item["local_date"] not in valid_dates or item["kickoff_utc"] <= now:
                 continue
+            if _upsert_tennis_match(db, item):
+                added += 1
+        db.commit()
 
-            found = _parse_tennisexplorer_html(html_txt, def_cat)
-            if d_iso == dates_iso[1] and def_cat == "Challenger/ITF":
-                p_cnt = len(re.findall(r"player/", html_txt))
-                diag_info = f"plink={p_cnt},parsed={len(found)}"
+    enriched = _enrich_tennis_splits(db, limit=40)
 
-            for item in found[:45]:  # Limita a 45 singolari migliori al giorno per non intasare
-                classified = _classify_tennis_tournament(item["tourn"], def_cat)
-                if not classified:
-                    continue
-                c_code, l_code, is_slam, surface = classified
-
-                try:
-                    dt_rome = datetime.strptime(f"{d_iso} {item['time']}", "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-                    kickoff_utc = dt_rome.astimezone(timezone.utc).replace(tzinfo=None)
-                except ValueError:
-                    kickoff_utc = datetime.strptime(d_iso, "%Y-%m-%d")
-
-                s1, s2 = item["s1"], item["s2"]
-                is_final = s1 is not None and s2 is not None and (s1 >= 2 or s2 >= 2)
-                uid = item["detail_id"] or f"{d_iso}_{normalize_team_key(item['p1'])[:16]}_{normalize_team_key(item['p2'])[:16]}"
-                ext_id = f"texp_{uid}"[:120]
-
-                if is_final:
-                    _archive_finished_match(db, ext_id, "tennis", l_code, item["tourn"], d_iso, item["p1"], item["p2"], s1, s2)
-
-                match = db.query(Match).filter_by(external_id=ext_id).first()
-                if not match:
-                    dup = _match_already_exists(db, "tennis", l_code, d_iso, item["p1"], item["p2"])
-                    match = dup if dup else Match(external_id=ext_id)
-                    if not dup:
-                        db.add(match)
-                        added += 1
-
-                match.sport = "tennis"
-                match.country_code = c_code
-                match.league_code = l_code
-                match.league_name = item["tourn"][:140]
-                match.match_date = d_iso
-                match.kickoff_utc = kickoff_utc
-                match.home_team = item["p1"][:120]
-                match.away_team = item["p2"][:120]
-                match.is_slam = is_slam
-                match.surface = surface
-                match.status = "FINAL" if is_final else "SCHEDULED"
-                if is_final:
-                    match.home_score = s1
-                    match.away_score = s2
-                match.updated_at = datetime.utcnow()
-            db.commit()
-
-    # 2. TheSportsDB eventsday per lo sport Tennis su tutti i 7 giorni
     for d_iso in dates_iso:
         data = _safe_get(
             f"https://www.thesportsdb.com/api/v1/json/{TSDB_KEY}/eventsday.php",
@@ -584,8 +739,8 @@ def fetch_tennis_7d_all_sources(db, dates_iso: list[str]) -> tuple[int, str]:
             try:
                 kickoff_utc, local_date = _parse_datetime(dt_str)
             except Exception:
-                kickoff_utc, local_date = datetime.utcnow(), d_iso
-            if local_date not in valid_dates:
+                continue
+            if local_date not in valid_dates or kickoff_utc <= now:
                 continue
             ext_id = f"tsdb_ten_{ev.get('idEvent')}"[:120]
             if db.query(Match).filter_by(external_id=ext_id).first() or _match_already_exists(db, "tennis", l_code, local_date, h_name, a_name):
@@ -598,9 +753,8 @@ def fetch_tennis_7d_all_sources(db, dates_iso: list[str]) -> tuple[int, str]:
             ))
             added += 1
         db.commit()
-        time.sleep(0.2)
+        time.sleep(0.15)
 
-    # 3. The Odds API active tennis_* (0 crediti)
     if ODDS_API_KEY:
         sports_list = _safe_get("https://api.the-odds-api.com/v4/sports", params={"apiKey": ODDS_API_KEY}, use_std=True)
         if isinstance(sports_list, list):
@@ -619,10 +773,10 @@ def fetch_tennis_7d_all_sources(db, dates_iso: list[str]) -> tuple[int, str]:
                         kickoff_utc, local_date = _parse_datetime(ev.get("commence_time"))
                     except Exception:
                         continue
-                    if local_date not in valid_dates:
+                    if local_date not in valid_dates or kickoff_utc <= now:
                         continue
                     h_name, a_name = (ev.get("home_team") or "").strip(), (ev.get("away_team") or "").strip()
-                    if not h_name or not a_name:
+                    if not h_name or not a_name or "/" in h_name:
                         continue
                     ext_id = f"odds_ten_{ev.get('id')}"[:120]
                     if db.query(Match).filter_by(external_id=ext_id).first() or _match_already_exists(db, "tennis", l_code, local_date, h_name, a_name):
@@ -636,11 +790,175 @@ def fetch_tennis_7d_all_sources(db, dates_iso: list[str]) -> tuple[int, str]:
                     added += 1
                 db.commit()
 
-    return added, diag_info
+    return added, f"tennistack_parsed={parsed_total}, nuovi={added}, schede={enriched}"
+
+
+ESPN_BASKET = {
+    "nba": ("us", "NBA", "nba"),
+    "lba": ("it", "Serie A LBA", "lba"),
+    "euroleague": ("eu", "Eurolega", "euroleague"),
+}
+
+
+def _espn_walk_entries(node, acc: list):
+    if isinstance(node, dict):
+        entries = node.get("entries")
+        if isinstance(entries, list):
+            acc.extend(entries)
+        standings = node.get("standings")
+        if isinstance(standings, dict) and isinstance(standings.get("entries"), list):
+            acc.extend(standings["entries"])
+        for child in node.get("children") or []:
+            _espn_walk_entries(child, acc)
+    elif isinstance(node, list):
+        for child in node:
+            _espn_walk_entries(child, acc)
+
+
+def _espn_stat_map(entry: dict) -> dict:
+    bag = {}
+    for raw in entry.get("stats") or []:
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("name") or raw.get("abbreviation") or ""
+        if name:
+            bag[name] = raw
+    return bag
+
+
+def _espn_stat_num(bag: dict, *names: str):
+    for name in names:
+        raw = bag.get(name) or {}
+        val = raw.get("value")
+        if isinstance(val, (int, float)):
+            return float(val)
+        disp = str(raw.get("displayValue") or "").strip()
+        try:
+            return float(disp)
+        except ValueError:
+            continue
+    return None
+
+
+def _save_espn_standings(db, league_code: str, slug: str):
+    data = _safe_get(f"https://site.api.espn.com/apis/v2/sports/basketball/{slug}/standings", use_std=True)
+    entries = []
+    _espn_walk_entries(data, entries)
+    saved = 0
+    seen = set()
+    for entry in entries:
+        team = entry.get("team") if isinstance(entry, dict) else None
+        if not isinstance(team, dict):
+            continue
+        name = (team.get("displayName") or team.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        bag = _espn_stat_map(entry)
+        gf = _espn_stat_num(bag, "avgPointsFor")
+        ga = _espn_stat_num(bag, "avgPointsAgainst")
+        wins = _espn_stat_num(bag, "wins")
+        losses = _espn_stat_num(bag, "losses")
+        if gf is None or ga is None:
+            continue
+        seen.add(name)
+        row = db.query(TeamStat).filter_by(sport="basketball", league_code=league_code, team_name=name[:120]).first()
+        if not row:
+            row = TeamStat(sport="basketball", league_code=league_code, team_name=name[:120])
+            db.add(row)
+        row.games_played = int((wins or 0) + (losses or 0))
+        row.wins = int(wins or 0)
+        row.losses = int(losses or 0)
+        row.draws = 0
+        row.points_for_avg = round(gf, 2)
+        row.points_against_avg = round(ga, 2)
+        row.updated_at = datetime.utcnow()
+        saved += 1
+    if saved:
+        db.commit()
+    return saved
+
+
+def fetch_espn_basketball(db, dates_iso: list[str]) -> int:
+    """NBA / Eurolega / LBA da ESPN. La data della partita è quella di Roma, non quella USA."""
+    valid = set(dates_iso)
+    today = datetime.now(TZ).date()
+    stamps = [(today + timedelta(days=i)).strftime("%Y%m%d") for i in range(-1, ROLLING_DAYS + 2)]
+    now = now_utc_naive()
+    added = 0
+    for l_code, (c_code, l_name, slug) in ESPN_BASKET.items():
+        try:
+            _save_espn_standings(db, l_code, slug)
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Classifica ESPN %s: %s", slug, exc)
+        seen_ids = set()
+        for ds in stamps:
+            data = _safe_get(
+                f"https://site.api.espn.com/apis/site/v2/sports/basketball/{slug}/scoreboard",
+                params={"dates": ds, "limit": 300},
+                use_std=True,
+            )
+            for ev in (data or {}).get("events") or []:
+                ev_id = str(ev.get("id") or "")
+                if not ev_id or ev_id in seen_ids:
+                    continue
+                comps = ev.get("competitions") or []
+                comp = comps[0] if comps else {}
+                status = ((comp.get("status") or {}).get("type") or {})
+                state = (status.get("state") or "").lower()
+                try:
+                    kickoff_utc, local_date = _parse_datetime(ev.get("date") or comp.get("date"))
+                except Exception:
+                    continue
+                if local_date not in valid or kickoff_utc <= now or state not in ("pre", ""):
+                    continue
+                home = away = None
+                for side in comp.get("competitors") or []:
+                    team = side.get("team") or {}
+                    item = {
+                        "name": (team.get("displayName") or team.get("name") or "").strip(),
+                        "id": str(team.get("id") or ""),
+                    }
+                    if side.get("homeAway") == "home":
+                        home = item
+                    elif side.get("homeAway") == "away":
+                        away = item
+                if not home or not away or not home["name"] or not away["name"]:
+                    continue
+                seen_ids.add(ev_id)
+                ext_id = f"espn_bk_{slug}_{ev_id}"[:120]
+                match = db.query(Match).filter_by(external_id=ext_id).first()
+                created = False
+                if not match:
+                    dup = _match_already_exists(db, "basketball", l_code, local_date, home["name"], away["name"])
+                    match = dup if dup else Match(external_id=ext_id)
+                    if not dup:
+                        db.add(match)
+                        created = True
+                match.sport = "basketball"
+                match.country_code = c_code
+                match.league_code = l_code
+                match.league_name = l_name
+                match.match_date = local_date
+                match.kickoff_utc = kickoff_utc
+                match.home_team = home["name"][:120]
+                match.away_team = away["name"][:120]
+                if home["id"]:
+                    match.home_team_id = home["id"][:60]
+                if away["id"]:
+                    match.away_team_id = away["id"][:60]
+                match.espn_event_id = ev_id[:60]
+                match.status = "SCHEDULED"
+                match.updated_at = datetime.utcnow()
+                if created:
+                    added += 1
+            db.commit()
+    return added
 
 
 # =====================================================================
 # MOTORE 2: THESCORE PUBLIC API (TUTTI I 7 GIORNI NBA/CALCIO + ZERO PORTIERI!)
+# =====================================================================
 # =====================================================================
 def _extract_schedule_event_ids_7d(sched: dict, dates_iso: list[str]) -> list:
     """
@@ -1895,10 +2213,26 @@ def grade_past_predictions(db):
             won = as_ >= hs and total >= 2
         elif code.startswith("BASK_OVER_"):
             won = total > float(code.split("_")[-1])
+        elif code.startswith("BASK_UNDER_"):
+            won = total < float(code.split("_")[-1])
+        elif code.startswith("BASK_COVER_H_"):
+            won = diff > float(code.split("_")[-1])
+        elif code.startswith("BASK_COVER_A_"):
+            won = (-diff) > float(code.split("_")[-1])
+        elif code.startswith("BASK_PLUS_H_"):
+            won = (-diff) < float(code.split("_")[-1])
+        elif code.startswith("BASK_PLUS_A_"):
+            won = diff < float(code.split("_")[-1])
         elif code == "TENNIS_2_0_HOME":
             won = hs == 2 and as_ == 0
         elif code == "TENNIS_2_0_AWAY":
             won = as_ == 2 and hs == 0
+        elif code == "TENNIS_3_SETS":
+            won = (hs + as_) == 3
+        elif code == "TENNIS_SET_HOME":
+            won = hs >= 1
+        elif code == "TENNIS_SET_AWAY":
+            won = as_ >= 1
 
         if won is True:
             pred.outcome, pred.profit = "WON", round(pred.odds - 1.0, 2)
@@ -1914,10 +2248,15 @@ def run_diagnostics() -> str:
 
     db = SessionLocal()
     try:
-        fb_cnt = db.query(Match).filter_by(sport="football").count()
-        bk_cnt = db.query(Match).filter_by(sport="basketball").count()
-        bk_22 = db.query(Match).filter_by(sport="basketball", match_date="2026-12-22").count()
-        tn_cnt = db.query(Match).filter_by(sport="tennis").count()
+        fb_cnt = apply_upcoming(db.query(Match).filter_by(sport="football")).count()
+        bk_cnt = apply_upcoming(db.query(Match).filter_by(sport="basketball")).count()
+        tn_cnt = apply_upcoming(db.query(Match).filter_by(sport="tennis")).count()
+        day_bits = []
+        for d in window_dates():
+            n_bk = apply_upcoming(db.query(Match).filter_by(sport="basketball", match_date=d)).count()
+            n_tn = apply_upcoming(db.query(Match).filter_by(sport="tennis", match_date=d)).count()
+            day_bits.append(f"{d[8:10]}/{d[5:7]} bk {n_bk} tn {n_tn}")
+        days_lbl = " | ".join(day_bits)
         h_cnt = db.query(MatchHistory).count()
         hc_cnt = db.query(MatchHistory).filter(MatchHistory.home_corners.isnot(None)).count()
         it_cnt = db.query(InternalTeamStat).count()
@@ -1935,7 +2274,8 @@ def run_diagnostics() -> str:
     return (
         f"🛠 <b>DIAGNOSTICA LIVE BOT v9</b>\n"
         f"• Ora Italiana: <code>{today_it}</code> | Sync: <b>{sync_lbl}</b>\n"
-        f"• Calendario 7gg: ⚽ <code>{fb_cnt}</code> | 🏀 <code>{bk_cnt}</code> (il 22/12: <code>{bk_22}</code>) | 🎾 <code>{tn_cnt}</code>\n"
+        f"• Calendario ancora da giocare: ⚽ <code>{fb_cnt}</code> | 🏀 <code>{bk_cnt}</code> | 🎾 <code>{tn_cnt}</code>\n"
+        f"• Giorni (ora Roma): <code>{days_lbl}</code>\n"
         f"• Marcatori DB (senza portieri): <code>{es_cnt}</code>\n"
         f"• Test Atalanta: <code>{len(ata_test)}</code> ({ata_sample})\n"
         f"• Test NBA Celtics: <code>{len(nba_test)}</code> ({nba_sample})\n"
@@ -1953,11 +2293,17 @@ def sync_all_data() -> dict:
     db = SessionLocal()
     try:
         today_local = datetime.now(TZ).date()
-        dates_iso = [(today_local + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(-1, ROLLING_DAYS)]
+        dates_iso = window_dates()
         valid_dates = set(dates_iso)
 
-        cutoff_str = (today_local - timedelta(days=3)).strftime("%Y-%m-%d")
-        db.query(Match).filter(Match.match_date < cutoff_str).delete()
+        try:
+            grade_past_predictions(db)
+            db.commit()
+        except Exception as e:
+            db.rollback()
+            logger.warning("Errore chiusura pronostici prima della pulizia: %s", e)
+        purge_outside_window(db)
+
         db.query(PlayerCache).filter(~PlayerCache.team_id.like("v9_%")).delete(synchronize_session=False)
         # Svuota e ricarica ExternalScorer pulito al 100% per eliminare eventuali portieri salvati dalle versioni precedenti!
         db.query(ExternalScorer).delete()
@@ -1974,6 +2320,13 @@ def sync_all_data() -> dict:
         except Exception as e:
             db.rollback()
             logger.warning("Errore theScore: %s", e)
+
+        try:
+            bk_added = fetch_espn_basketball(db, dates_iso)
+            logger.info("Basket ESPN (finestra Roma): +%d partite", bk_added)
+        except Exception as e:
+            db.rollback()
+            logger.warning("Errore basket ESPN: %s", e)
 
         try:
             tn_added, tn_diag = fetch_tennis_7d_all_sources(db, dates_iso)
@@ -2016,14 +2369,15 @@ def sync_all_data() -> dict:
             fetch_real_odds(db)
             grade_past_predictions(db)
             db.commit()
+            purge_outside_window(db)
         except Exception as post_err:
             db.rollback()
             logger.warning("Errore post-sync: %s", post_err)
 
         counts = {
-            "football": db.query(Match).filter_by(sport="football").count(),
-            "basketball": db.query(Match).filter_by(sport="basketball").count(),
-            "tennis": db.query(Match).filter_by(sport="tennis").count(),
+            "football": apply_upcoming(db.query(Match).filter_by(sport="football")).count(),
+            "basketball": apply_upcoming(db.query(Match).filter_by(sport="basketball")).count(),
+            "tennis": apply_upcoming(db.query(Match).filter_by(sport="tennis")).count(),
             "history": db.query(MatchHistory).count(),
             "int_teams": db.query(InternalTeamStat).count(),
             "ext_scorers": db.query(ExternalScorer).count(),
