@@ -496,17 +496,21 @@ def _parse_tennistack_day(html_txt: str, fallback_day: str) -> list[dict]:
     if not html_txt or "data-href" not in html_txt:
         return []
     rows = re.findall(r"<tr\b([^>]*)>([\s\S]*?)</tr>", html_txt, flags=re.I)
-    tournament, badge, surface = "Tennis", "", "Hard"
+    tournament, badge, surface = "Tennis", "", ""
     parsed, pending = [], None
     for attrs, body in rows:
         if "t-head" in attrs:
-            title = ""
-            m_title = re.search(r'title="([^"]+)"', attrs) or re.search(r'title="([^"]+)"', body)
+            surface = ""
+            tournament_title = ""
+            m_title = re.search(r'class="t-title"[^>]*title="([^"]+)"', body)
             if m_title:
-                title = html.unescape(m_title.group(1))
-                bit = title.split("·")
-                if len(bit) > 1 and bit[1].strip():
-                    surface = bit[1].strip()
+                tournament_title = html.unescape(m_title.group(1))
+                if "·" in tournament_title:
+                    surface = tournament_title.split("·")[-1].strip()
+            if not surface:
+                sm = re.search(r'title="(clay|hard|grass|indoor|carpet)"', body, flags=re.I)
+                if sm:
+                    surface = sm.group(1)
             b_m = re.search(r'tbadge[^>]*>([\s\S]*?)</span>', body, flags=re.I)
             n_m = re.search(r'tname[^>]*>([\s\S]*?)</a>', body, flags=re.I)
             if b_m:
@@ -561,7 +565,7 @@ def _parse_tennistack_day(html_txt: str, fallback_day: str) -> list[dict]:
             "round": pending["round"] or rnd,
             "tournament": pending["tournament"],
             "badge": pending["badge"],
-            "surface": pending["surface"] or "Hard",
+            "surface": pending["surface"] or "",
             "c_code": c_code,
             "l_code": l_code,
             "is_slam": is_slam,
@@ -654,22 +658,16 @@ def _upsert_tennis_match(db, item: dict) -> bool:
     match.kickoff_utc = item["kickoff_utc"]
     match.home_team = item["p1"][:120]
     match.away_team = item["p2"][:120]
-    match.surface = _surface_key(item["surface"]).title() if item["surface"] else "Hard"
-    if _surface_key(item["surface"]) == "clay":
-        match.surface = "Clay"
-    elif _surface_key(item["surface"]) == "grass":
-        match.surface = "Grass"
-    elif _surface_key(item["surface"]) == "indoor":
-        match.surface = "Indoor"
-    else:
-        match.surface = "Hard"
+    raw_surface = (item.get("surface") or "").strip()
+    sk = _surface_key(raw_surface) if raw_surface else ""
+    match.surface = {"clay": "Clay", "grass": "Grass", "indoor": "Indoor", "hard": "Hard"}.get(sk, "")
     match.is_slam = item["is_slam"]
     match.status = "SCHEDULED"
     match.updated_at = datetime.utcnow()
     return created
 
 
-def _enrich_tennis_splits(db, limit: int = 40):
+def _enrich_tennis_splits(db, limit: int = 70):
     now = now_utc_naive()
     rows = []
     for m in db.query(Match).filter(Match.sport == "tennis", Match.status == "SCHEDULED").all():
@@ -1403,7 +1401,7 @@ def fetch_football_data_org(db, dates_iso: list[str]):
 # =====================================================================
 # MOTORE 4: THESPORTSDB (CON GIORNI COMPLETI 7GG PER BASKET!) & ODDS API
 # =====================================================================
-def _record_goal_details(db, team_name: str, details_str: str):
+def _record_goal_details(db, team_name: str, details_str: str, opponent: str = "", event_id: str = ""):
     if not details_str:
         return
     t_key = normalize_team_key(team_name)
@@ -1427,6 +1425,57 @@ def _record_goal_details(db, team_name: str, details_str: str):
             rec.matches_recorded += 1
             seen_match.add(name)
         rec.updated_at = datetime.utcnow()
+        if opponent:
+            _remember_victim(db, name, opponent, event_id)
+
+
+def _remember_victim(db, player_name: str, opponent: str, event_id: str = ""):
+    """Gol contro un club, senza contarli due volte se lo stesso tabellino viene riletto."""
+    p_key = normalize_team_key(player_name)[:100]
+    opp = (opponent or "").strip()[:80]
+    if not p_key or not opp:
+        return
+    row = db.query(PlayerCache).filter_by(sport="football", league_code="victims", team_id=p_key).first()
+    data = {}
+    if row and row.players_json:
+        try:
+            data = json.loads(row.players_json)
+        except Exception:
+            data = {}
+    seen = data.get("seen") or []
+    marker = f"{event_id}:{p_key}:{normalize_team_key(opp)}"[:140]
+    if event_id and marker in seen:
+        return
+    clubs = data.get("clubs") or {}
+    clubs[opp] = int(clubs.get(opp) or 0) + 1
+    if event_id:
+        seen.append(marker)
+    if not row:
+        row = PlayerCache(sport="football", league_code="victims", team_id=p_key, players_json="{}")
+        db.add(row)
+    row.players_json = json.dumps({"clubs": clubs, "seen": seen[-300:]}, ensure_ascii=False)
+    row.updated_at = datetime.utcnow()
+
+
+def get_player_victims(db, player_name: str) -> list[tuple[str, int]]:
+    p_key = normalize_team_key(player_name)[:100]
+    row = db.query(PlayerCache).filter_by(sport="football", league_code="victims", team_id=p_key).first()
+    if not row or not row.players_json:
+        return []
+    try:
+        clubs = json.loads(row.players_json).get("clubs") or {}
+    except Exception:
+        return []
+    pairs = [(name, int(n)) for name, n in clubs.items() if int(n) > 0]
+    pairs.sort(key=lambda x: x[1], reverse=True)
+    return pairs[:5]
+
+
+def goals_against_team(victims: list[tuple[str, int]], opponent: str) -> int:
+    for name, n in victims:
+        if teams_match(name, opponent):
+            return n
+    return 0
 
 
 def fetch_tsdb_league(db, sport: str, league_code: str, country_code: str, league_name: str, tsdb_id: str, dates_iso: list[str]):
@@ -1480,8 +1529,8 @@ def _upsert_tsdb_event(db, sport: str, league_code: str, country_code: str, leag
     if is_final:
         is_new_archive = _archive_finished_match(db, ext_id, sport, league_code, league_name, local_date, h_team, a_team, hs, as_)
         if is_new_archive and sport == "football":
-            _record_goal_details(db, h_team, ev.get("strHomeGoalDetails") or "")
-            _record_goal_details(db, a_team, ev.get("strAwayGoalDetails") or "")
+            _record_goal_details(db, h_team, ev.get("strHomeGoalDetails") or "", a_team, ev_id)
+            _record_goal_details(db, a_team, ev.get("strAwayGoalDetails") or "", h_team, ev_id)
 
     if local_date not in valid_dates:
         return
@@ -1853,7 +1902,7 @@ def get_football_team_scorers(db, league_code: str, team_name: str, team_id: str
     squad, gk_blacklist = _fetch_squad_multi_source(db, "football", league_code, team_name, team_id)
     merged = {}
 
-    # 1. Marcatori ESTERNI (escludendo chiunque sia nella blacklist portieri!)
+    # 1. Marcatori ESTERNI: i gol contano, il ruolo no. Niente etichetta finta da attaccante.
     for r in db.query(ExternalScorer).all():
         if len(r.team_name) > 3 and teams_match(r.team_name, team_name):
             k = r.player_name.lower()
@@ -1862,14 +1911,14 @@ def get_football_team_scorers(db, league_code: str, team_name: str, team_id: str
             if k not in merged or r.goals > merged[k]["ext_goals"]:
                 merged[k] = {
                     "name": r.player_name,
-                    "pos": "Attaccante",
+                    "pos": "",
                     "ext_goals": r.goals,
                     "int_goals": 0,
                     "apps": r.played_matches,
                     "source": "Esterno",
                 }
 
-    # 2. Marcatori INTERNI
+    # 2. Marcatori INTERNI (tabellini archiviati dal bot)
     t_key = normalize_team_key(team_name)
     for r in db.query(InternalPlayerStat).filter_by(sport="football").all():
         if teams_match(r.team_name, team_name) or r.team_key == t_key:
@@ -1881,53 +1930,39 @@ def get_football_team_scorers(db, league_code: str, team_name: str, team_id: str
             else:
                 merged[k] = {
                     "name": r.player_name,
-                    "pos": "Attaccante",
+                    "pos": "",
                     "ext_goals": 0,
                     "int_goals": r.goals,
                     "apps": r.matches_recorded,
                     "source": "Archivio Bot",
                 }
 
-    # 3. Integra con gli attaccanti e centrocampisti della rosa reale (zero portieri e zero difensori centrali se ci sono attaccanti)
+    # 3. Ruolo vero dalla rosa. I difensori restano se hanno gol. Chi ha 0 gol non scavalca chi segna.
     for p in squad:
         k = p["name"].lower()
         pos_raw = (p.get("pos") or "").strip()
         if k in gk_blacklist or is_goalkeeper(pos_raw):
             merged.pop(k, None)
             continue
-        pos_l = pos_raw.lower()
         p_goals = int(p.get("goals") or 0)
         if k in merged:
             if pos_raw:
                 merged[k]["pos"] = pos_raw
             if p_goals > merged[k]["ext_goals"]:
                 merged[k]["ext_goals"] = p_goals
-        else:
-            is_def = pos_raw.upper() in ("D", "DF", "CB", "LB", "RB") or any(w in pos_l for w in ("back", "defender", "defence", "difensore", "terzino"))
-            if not is_def:
-                merged[k] = {
-                    "name": p["name"],
-                    "pos": pos_raw or "Attaccante",
-                    "ext_goals": p_goals,
-                    "int_goals": 0,
-                    "apps": 0,
-                    "source": "Rosa Reale",
-                }
+        elif p_goals > 0:
+            merged[k] = {
+                "name": p["name"],
+                "pos": pos_raw,
+                "ext_goals": p_goals,
+                "int_goals": 0,
+                "apps": 0,
+                "source": "Rosa Reale",
+            }
 
-    def _rank_key(item):
-        pos_u = (item["pos"] or "").upper()
-        pos_l = pos_u.lower()
-        if pos_u in ("F", "FW", "ST", "CF") or any(w in pos_l for w in ("forward", "striker", "attaccante", "punta")):
-            pos_score = 4
-        elif pos_u in ("LW", "RW", "AM", "CAM") or any(w in pos_l for w in ("wing", "attack", "ala", "trequartista")):
-            pos_score = 3
-        elif pos_u in ("M", "MF", "CM") or any(w in pos_l for w in ("mid", "centrocampista")):
-            pos_score = 2
-        else:
-            pos_score = 1
-        return (item["ext_goals"] * 2 + item["int_goals"] * 3, pos_score)
-
-    return sorted(merged.values(), key=_rank_key, reverse=True)[:6]
+    ranked = sorted(merged.values(), key=lambda item: (item["ext_goals"] + item["int_goals"], item["ext_goals"]), reverse=True)
+    scored = [p for p in ranked if p["ext_goals"] + p["int_goals"] > 0]
+    return (scored or ranked)[:6]
 
 
 def get_basketball_team_players(db, league_code: str, team_name: str, team_id: str = "") -> list[dict]:
