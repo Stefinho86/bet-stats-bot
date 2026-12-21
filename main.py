@@ -131,10 +131,12 @@ def main_menu_kb():
 
 def stats_hub_kb():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚽ Statistiche Squadre — Calcio", callback_data="st|int|football")],
-        [InlineKeyboardButton("🏀 Statistiche Squadre — Basket", callback_data="st|int|basketball")],
-        [InlineKeyboardButton("🎯 Classifica Capocannonieri Stagionali", callback_data="st|ext_sc|football")],
-        [InlineKeyboardButton("🧠 Marcatori Registrati dal Bot", callback_data="st|int_pl|football")],
+        [InlineKeyboardButton("🧠 INTERNE — Squadre Calcio", callback_data="st|int|football")],
+        [InlineKeyboardButton("📡 ESTERNE — Squadre Calcio", callback_data="st|ext|football")],
+        [InlineKeyboardButton("🧠 INTERNE — Squadre Basket", callback_data="st|int|basketball")],
+        [InlineKeyboardButton("📡 ESTERNE — Squadre Basket", callback_data="st|ext|basketball")],
+        [InlineKeyboardButton("📡 ESTERNI — Capocannonieri stagionali", callback_data="st|ext_sc|football")],
+        [InlineKeyboardButton("🧠 INTERNI — Marcatori dai tabellini", callback_data="st|int_pl|football")],
         [InlineKeyboardButton("🏠 Menu Principale", callback_data="home")],
     ])
 
@@ -153,10 +155,9 @@ def _build_stats_hub_text() -> str:
         f"{_sync_banner()}"
         "📊 <b>ARCHIVIO STATISTICHE DEL BOT</b>\n\n"
         f"Il bot conserva in memoria tutte le partite concluse per calcolare medie gol, calci d'angolo, cartellini e stato di forma:\n\n"
-        f"• 📚 <b>Partite storiche in archivio:</b> <code>{h_cnt}</code>\n"
-        f"• 🛡 <b>Squadre analizzate:</b> <code>{it_cnt}</code>\n"
-        f"• ⚽ <b>Capocannonieri in database:</b> <code>{es_cnt}</code> (+ <code>{ip_cnt}</code> dai tabellini recenti)\n\n"
-        "Scegli cosa consultare:"
+        f"• 🧠 <b>Interne:</b> <code>{h_cnt}</code> partite archiviate, <code>{it_cnt}</code> squadre, <code>{ip_cnt}</code> marcatori dai tabellini\n"
+        f"• 📡 <b>Esterne:</b> <code>{es_cnt}</code> capocannonieri dai feed di stagione\n\n"
+        "Interne e esterne sono due elenchi separati. Non vengono mischiate."
     )
 
 
@@ -342,17 +343,41 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     .limit(15)
                     .all()
                 )
-                title = "⚽ CALCIO" if sport == "football" else "🏀 BASKET"
+                title = "CALCIO" if sport == "football" else "BASKET"
                 unit_lbl = "gol" if sport == "football" else "pt"
                 if not rows:
-                    txt = f"🧠 <b>STATISTICHE SQUADRE — {title}</b>\n\nAncora nessuna partita in archivio."
+                    txt = f"🧠 <b>STATISTICHE INTERNE — {title}</b>\n\nAncora nessuna partita nell'archivio del bot."
                 else:
-                    lines = [f"🧠 <b>MIGLIORI ATTACCHI IN ARCHIVIO — {title}</b>\n"]
+                    lines = [f"🧠 <b>STATISTICHE INTERNE — {title}</b>", "<i>Solo partite finite archiviate dal bot.</i>\n"]
                     for r in rows:
                         extra = f" | Angoli: <code>{r.corners_for_avg:.1f}</code> | Over 2.5: <code>{r.over_25_pct:.0f}%</code>" if sport == "football" else ""
                         lines.append(
                             f"• <b>{html.escape(r.team_name)}</b> ({r.games_played} gare: {r.wins}V-{r.draws}P-{r.losses}S)\n"
-                            f"   Media: <code>{r.gf_avg:.2f}</code> {unit_lbl} fatti / <code>{r.ga_avg:.2f}</code> subiti{extra}"
+                            f"   Media interna: <code>{r.gf_avg:.2f}</code> {unit_lbl} fatti / <code>{r.ga_avg:.2f}</code> subiti{extra}"
+                        )
+                    txt = "\n".join(lines)
+                await _safe_edit(q, txt, reply_markup=back_kb)
+                return
+
+            if sub == "ext":
+                sport = parts[2]
+                rows = (
+                    db.query(TeamStat)
+                    .filter_by(sport=sport)
+                    .order_by(TeamStat.points_for_avg.desc())
+                    .limit(15)
+                    .all()
+                )
+                title = "CALCIO" if sport == "football" else "BASKET"
+                unit_lbl = "gol" if sport == "football" else "pt"
+                if not rows:
+                    txt = f"📡 <b>STATISTICHE ESTERNE — {title}</b>\n\nNessuna classifica dai feed. Premi Aggiorna Dati."
+                else:
+                    lines = [f"📡 <b>STATISTICHE ESTERNE — {title}</b>", "<i>Classifiche e medie scaricate dai feed, non dall'archivio del bot.</i>\n"]
+                    for r in rows:
+                        lines.append(
+                            f"• <b>{html.escape(r.team_name)}</b> (#{r.rank or '-'}, {r.games_played} gare: {r.wins}V-{r.draws}P-{r.losses}S)\n"
+                            f"   Media esterna: <code>{r.points_for_avg:.2f}</code> {unit_lbl} fatti / <code>{r.points_against_avg:.2f}</code> subiti"
                         )
                     txt = "\n".join(lines)
                 await _safe_edit(q, txt, reply_markup=back_kb)
@@ -361,9 +386,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sub == "int_pl":
                 rows = db.query(InternalPlayerStat).filter_by(sport="football").order_by(InternalPlayerStat.goals.desc()).limit(20).all()
                 if not rows:
-                    txt = "⚽ <b>MARCATORI REGISTRATI DAL BOT</b>\n\nQuesta classifica si popola automaticamente man mano che il bot registra i tabellini delle partite concluse giorno dopo giorno."
+                    txt = "🧠 <b>MARCATORI INTERNI</b>\n\nQuesta lista si riempie con i gol letti nei tabellini che il bot archivia. È separata dai capocannonieri esterni."
                 else:
-                    lines = ["⚽ <b>MARCATORI REGISTRATI DAI TABELLINI RECENTI</b>\n"]
+                    lines = ["🧠 <b>MARCATORI INTERNI — tabellini archiviati</b>\n"]
                     for idx, r in enumerate(rows, start=1):
                         lines.append(f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <b>{r.goals} gol</b>")
                     txt = "\n".join(lines)
@@ -373,9 +398,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if sub == "ext_sc":
                 rows = db.query(ExternalScorer).order_by(ExternalScorer.goals.desc()).limit(20).all()
                 if not rows:
-                    txt = "🎯 <b>CAPOCANNONIERI STAGIONALI</b>\n\nPremi 🔄 Aggiorna Dati per caricare i marcatori."
+                    txt = "📡 <b>CAPOCANNONIERI ESTERNI</b>\n\nPremi Aggiorna Dati per caricare i gol di stagione dai feed. Non include l'archivio interno."
                 else:
-                    lines = ["🎯 <b>TOP 20 CAPOCANNONIERI D'EUROPA (Stagione in corso)</b>\n"]
+                    lines = ["📡 <b>CAPOCANNONIERI ESTERNI — stagione dai feed</b>\n"]
                     for idx, r in enumerate(rows, start=1):
                         lines.append(f"{idx}. <b>{html.escape(r.player_name)}</b> ({html.escape(r.team_name)}) — <b>{r.goals} gol</b>")
                     txt = "\n".join(lines)
@@ -509,7 +534,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action == "sc":
         match_id = int(parts[1])
         c_code = parts[2] if len(parts) > 2 else "it"
-        await _safe_edit(q, "⏳ Calcolo probabili marcatori (escludendo portieri e difensori)...")
+        await _safe_edit(q, "⏳ Calcolo marcatori dai gol reali (portieri esclusi, ruolo non conta)...")
         txt = await asyncio.to_thread(_run_scorers_sync, match_id)
         kb = [
             [InlineKeyboardButton("⬅️ Torna ai 3 Pronostici", callback_data=f"mt|{match_id}|{c_code}")],
@@ -576,6 +601,20 @@ async def post_init(app: Application):
         BotCommand("sync", "Aggiorna subito tutti i dati"),
         BotCommand("debug", "Diagnostica API e database"),
     ])
+    if ADMIN_CHAT_ID:
+        try:
+            now_it = datetime.now(TZ).strftime("%d/%m/%Y %H:%M:%S")
+            await app.bot.send_message(
+                chat_id=int(ADMIN_CHAT_ID),
+                text=(
+                    f"🟢 <b>Bot aggiornato — nuovo deploy</b>\n"
+                    f"Riavvio completato alle <code>{now_it}</code> (ora italiana).\n"
+                    "Tra pochi secondi parte lo scaricamento dei dati."
+                ),
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            logger.warning("Avviso di deploy non inviato: %s", e)
 
 
 def main():
